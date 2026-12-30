@@ -1,0 +1,77 @@
+# Visuals engine module for MHGU Recomp
+
+Moving grass on the hunting maps, cel shading and other picture filters for *Monster Hunter Generations Ultimate* on
+[MHGURecomp](https://github.com/morerokk/MHGURecomp) (Windows). It is an *engine module*: a native library the port loads from
+its `engine_modules/` folder. It is not a mod and not a Forge plugin, and it does not work on Switch or in an emulator. It is
+maintained here, not by the port's maintainers: please report problems with it here.
+
+![Grass, and grass with cel shading](docs/grass-and-cel.jpg)
+
+## Install
+1. Download `visuals-module-<version>.zip` from the Releases page. It has the module and the grass (about 460 MB unpacked).
+2. Close the game and copy the `engine_modules` folder from the zip into the folder where `mhgurecomp.exe` is.
+3. Add a line `visuals` to `engine_modules\enabled.txt` (create the file if it doesn't exist).
+4. Start the game. `log.txt` should say `[engine modules] visuals: loaded`.
+
+To uninstall, remove the line from `enabled.txt` and delete `engine_modules\visuals`.
+
+Engine modules are native code that runs with the game's rights. Only enable ones you trust; this one is open source here and
+downloads nothing.
+
+## Settings
+In the game: Forge menu (Insert) > Plugin UI > Visuals. Changes show at once and are saved. The same settings, with
+explanations, are in `engine_modules\visuals\visuals.ini`, which is read again whenever you save it.
+
+- **Grass** is on from the start: height, width, density, distance, colour, wind. Hunters and monsters press it down.
+- **Filters** are off at first. **F6** takes the next one: cel shading, painting, ink, vivid, film, old photograph, night.
+- **Cel shading** is for hunters and monsters only, unless you choose "Everything". Textures keep their detail.
+- Saturation, contrast, warmth, vignette and sharpness work with any filter or none.
+
+![Cel shading only on hunters and monsters](docs/characters.jpg)
+![The settings in the Forge menu](docs/menu.jpg)
+
+Measured on a Radeon RX 9070 XT at 3440x1440: grass costs about 5 to 8 percent of the FPS, cel shading about 12 percent. If
+that is too much, lower "Blades in a tuft", "Density" or "Distance".
+
+## Known limits
+- Made and tested with MHGURecomp 0.24.1. It depends on the port's internals, so a new release of the port may break it.
+- Grass grows only where a hunting map's ground is green. With mods that change a map, it can be missing or out of place.
+- No filters with MSAA.
+- **Not tested:** online play. Reports are welcome.
+
+## Build
+Needs MSYS2 with the UCRT64 `gcc`, and the Vulkan SDK. In PowerShell:
+
+    .\build.ps1 -release                                      # makes visuals.dll
+    .\build.ps1 -dst "C:\path\to\MHGURecomp\engine_modules"   # builds and installs
+
+The grass files are not in this repository: take the `grass` folder from a release zip and put it into
+`engine_modules\visuals`. Without it the filters still work.
+
+## How it works
+No file of the port is changed. The module redirects the exe's imports from `vulkan-1.dll` to its own functions, and replaces
+`vk_glsl_to_spirv` to learn which GLSL a shader came from.
+
+1. **Grass:** right after a ground mesh is drawn, its tufts are drawn with a copy of that pipeline: the ground's own shaders
+   plus blades, so light, shadow, fog and colour are the map's. Blades get simpler with distance.
+2. **Screen stage:** between the 3D scene and the game's own effects, so the HUD is untouched. The scene's picture is copied,
+   then one full-screen shader writes the result.
+3. **Only hunters and monsters:** copies of the game's pipelines write a mark into the picture's fourth channel. The screen
+   stage reads it and puts back what the game expects.
+4. **Menu:** drawn after the plugins' sections with the port's own ImGui, found by name in the exe's symbol table. If that
+   fails, the log says so and `visuals.ini` still works.
+
+| File | What |
+|---|---|
+| `visuals.c` | the hooks, finding the map area, settings, drawing the grass |
+| `post.c.inc`, `post.h` | the screen stage and its shaders |
+| `menu.c.inc` | the section in the Forge menu |
+| `engine_module_api.h` | the port's `runtime/engine_module_api.h` |
+
+A new setting needs one line each in `keys` (`visuals.c`), `menu_items` (`menu.c.inc`) and `visuals.ini`.
+
+## License
+Copyright (c) 2026 Huss3A. [CC BY-NC 4.0](LICENSE): use, change and share it, give credit to Huss3A, don't sell it.
+`engine_module_api.h` comes from MHGURecomp and keeps its MIT licence ([LICENSE-MHGURecomp-MIT.txt](LICENSE-MHGURecomp-MIT.txt)).
+The grass files in the release are worked out from the game's own maps; the game and its data belong to Capcom, and the
+licence above does not cover them. Not affiliated with Capcom or the MHGURecomp maintainers.
