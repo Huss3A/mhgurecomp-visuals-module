@@ -1,7 +1,7 @@
 # Visuals engine module for MHGU Recomp
 
 Moving grass on the hunting maps, cel shading and other picture filters for *Monster Hunter Generations Ultimate* on
-[MHGURecomp](https://github.com/morerokk/MHGURecomp) (Windows). It is an *engine module*: a native library the port loads from
+[MHGURecomp](https://github.com/morerokk/MHGURecomp) (Windows; Linux as a test build). It is an *engine module*: a native library the port loads from
 its `engine_modules/` folder. It is not a mod and not a Forge plugin, and it does not work on Switch or in an emulator. It is
 maintained here, not by the port's maintainers: please report problems with it here.
 
@@ -12,6 +12,9 @@ maintained here, not by the port's maintainers: please report problems with it h
 2. Close the game and copy the `engine_modules` folder from the zip into the folder where `mhgurecomp.exe` is.
 3. Add a line `visuals` to `engine_modules\enabled.txt` (create the file if it doesn't exist).
 4. Start the game. `log.txt` should say `[engine modules] visuals: loaded`.
+
+**Linux (test build):** it has its own download, with `visuals.so` instead of `visuals.dll`; the steps are the same. It has not
+been played with yet: reports are welcome, please with your `log.txt`.
 
 To uninstall, remove the line from `enabled.txt` and delete `engine_modules\visuals`.
 
@@ -45,11 +48,16 @@ Needs MSYS2 with the UCRT64 `gcc`, and the Vulkan SDK. In PowerShell:
     .\build.ps1 -release                                      # makes visuals.dll
     .\build.ps1 -dst "C:\path\to\MHGURecomp\engine_modules"   # builds and installs
 
+On Linux, with clang and the Vulkan headers:
+
+    ./build.sh                                    # makes visuals.so
+    ./build.sh ~/MHGURecomp/engine_modules        # builds and installs
+
 The grass files are not in this repository: take the `grass` folder from a release zip and put it into
 `engine_modules\visuals`. Without it the filters still work.
 
 ## How it works
-No file of the port is changed. The module redirects the exe's imports from `vulkan-1.dll` to its own functions, and replaces
+No file of the port is changed. The module redirects the program's Vulkan calls (its imports; on Linux its GOT) to its own functions, and replaces
 `vk_glsl_to_spirv` to learn which GLSL a shader came from.
 
 1. **Grass:** right after a ground mesh is drawn, its tufts are drawn with a copy of that pipeline: the ground's own shaders
@@ -66,6 +74,7 @@ No file of the port is changed. The module redirects the exe's imports from `vul
 | `visuals.c` | the hooks, finding the map area, settings, drawing the grass |
 | `post.c.inc`, `post.h` | the screen stage and its shaders |
 | `menu.c.inc` | the section in the Forge menu |
+| `windows.c.inc`, `linux.c.inc` | what differs between the two: hooks, files, threads, keys |
 | `engine_module_api.h` | the port's `runtime/engine_module_api.h` |
 
 A new setting needs one line each in `keys` (`visuals.c`), `menu_items` (`menu.c.inc`) and `visuals.ini`.

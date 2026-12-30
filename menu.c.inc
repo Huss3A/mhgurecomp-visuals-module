@@ -122,9 +122,9 @@ static bool menu_item(const MenuItem *item) {  // true: the player changed it
 // The filter key as a choice: none, F1 to F12.
 static bool menu_filter_key(void) {
     static const char entries[] = "None\0F1\0F2\0F3\0F4\0F5\0F6\0F7\0F8\0F9\0F10\0F11\0F12\0";
-    int choice = C.filter_key >= VK_F1 && C.filter_key <= VK_F12 ? C.filter_key - VK_F1 + 1 : 0;
+    int choice = C.filter_key >= KEY_F1 && C.filter_key <= KEY_F12 ? C.filter_key - KEY_F1 + 1 : 0;
     if (!ImGui.Combo("Key for the next filter", &choice, entries, -1)) return false;
-    C.filter_key = choice ? VK_F1 + choice - 1 : 0;
+    C.filter_key = choice ? KEY_F1 + choice - 1 : 0;
     return true;
 }
 static void menu_draw(void) {
@@ -151,91 +151,17 @@ static void my_imgui_run(void *cpu, int which) {
     if (which == FORGE_IMGUI_RENDER) menu_draw();
 }
 
-// Length of the x64 instruction at p, only for those a function starts with and that may run at another address
-// (push, sub rsp, register to register). 0: any other.
-static int movable_instruction(const uint8_t *p) {
-    int prefix = (*p & 0xF0) == 0x40;  // REX
-    const uint8_t *op = p + prefix;
-    if ((*op & 0xF8) == 0x50) return prefix + 1;                                // push register
-    if (op[0] == 0x83 && op[1] == 0xEC) return prefix + 3;                      // sub rsp, number
-    if ((op[0] == 0x89 || op[0] == 0x8B) && op[1] >= 0xC0) return prefix + 2;   // mov register, register
-    return 0;
-}
-// Puts a jump to `to` at the start of fn. Returns a function that does what fn did; NULL: fn starts in a way not known.
-static void *hook_function(uint8_t *fn, void *to) {
-    int moved = 0;
-    while (moved < JUMP_SIZE) {
-        int length = movable_instruction(fn + moved);
-        if (!length) return NULL;
-        moved += length;
-    }
-    uint8_t *original = VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!original) return NULL;
-    memcpy(original, fn, (size_t)moved);
-    write_jump(original + moved, fn + moved);
-    FlushInstructionCache(GetCurrentProcess(), original, 64);
-    return redirect(fn, to) ? original : NULL;
-}
-
-// ------------------------------------------------------------------ the exe's symbol table
-typedef struct {
-    const uint8_t *file;     // the exe, mapped into memory
-    const uint8_t *symbols;  // count entries of IMAGE_SIZEOF_SYMBOL bytes
-    const char *strings;     // names longer than 8 letters
-    uint32_t count;
-    const IMAGE_NT_HEADERS64 *nt;
-} SymbolTable;
-static bool symbols_open(SymbolTable *t) {
-    char path[MAX_PATH * 2];
-    if (!GetModuleFileNameA(NULL, path, sizeof path)) return false;
-    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER size = {0};
-    GetFileSizeEx(f, &size);
-    HANDLE mapping = CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL);
-    t->file = mapping ? MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) : NULL;
-    if (mapping) CloseHandle(mapping);
-    CloseHandle(f);
-    if (!t->file) return false;
-    t->nt = (void *)(t->file + ((const IMAGE_DOS_HEADER *)t->file)->e_lfanew);
-    // the file must be the exe that runs, not one an update has just put in its place
-    const IMAGE_NT_HEADERS64 *running = (void *)((uint8_t *)exe + ((IMAGE_DOS_HEADER *)exe)->e_lfanew);
-    uint32_t at = t->nt->FileHeader.PointerToSymbolTable;
-    t->count = t->nt->FileHeader.NumberOfSymbols;
-    if (t->nt->FileHeader.TimeDateStamp != running->FileHeader.TimeDateStamp ||
-        t->nt->OptionalHeader.SizeOfImage != running->OptionalHeader.SizeOfImage || !at || !t->count ||
-        at + (uint64_t)t->count * IMAGE_SIZEOF_SYMBOL + 4 > (uint64_t)size.QuadPart) {
-        UnmapViewOfFile(t->file);
-        return false;
-    }
-    t->symbols = t->file + at;
-    t->strings = (const char *)t->symbols + (size_t)t->count * IMAGE_SIZEOF_SYMBOL;
-    return true;
-}
-static void *symbol_address(const SymbolTable *t, const char *name) {  // (for names over 8 letters: all of ours)
-    for (uint32_t i = 0; i < t->count; i++) {
-        IMAGE_SYMBOL s;
-        memcpy(&s, t->symbols + (size_t)i * IMAGE_SIZEOF_SYMBOL, IMAGE_SIZEOF_SYMBOL);
-        bool in_section = s.SectionNumber > 0 && s.SectionNumber <= t->nt->FileHeader.NumberOfSections;
-        if (in_section && !s.N.Name.Short && !strcmp(t->strings + s.N.Name.Long, name))
-            return (uint8_t *)exe + IMAGE_FIRST_SECTION(t->nt)[s.SectionNumber - 1].VirtualAddress + s.Value;
-        i += s.NumberOfAuxSymbols;
-    }
-    return NULL;
-}
-
 static void menu_start(void) {
-    SymbolTable table;
-    uint8_t *run = (uint8_t *)GetProcAddress(exe, "forge_imgui_run");
-    bool found = run && symbols_open(&table);
+    void *run = port_export("forge_imgui_run");
+    bool found = run && symbols_open();
     if (found) {
         for (int i = 0; i < IMGUI_SYMBOLS; i++) {
-            void *address = symbol_address(&table, imgui_symbols[i].symbol);
+            void *address = symbol_address(imgui_symbols[i].symbol);
             if (!address) LOG("menu: this build of the port has no %s\n", imgui_symbols[i].symbol);
             found &= address != NULL;
             *(void **)imgui_symbols[i].function = address;
         }
-        UnmapViewOfFile(table.file);
+        symbols_close();
     }
     if (found) port_imgui_run = hook_function(run, (void *)my_imgui_run);
     if (port_imgui_run) LOG("menu: Forge menu > Plugin UI > Visuals\n");

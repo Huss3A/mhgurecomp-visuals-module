@@ -1,4 +1,4 @@
-// "Visuals": an engine module for MHGU Recomp (Windows x64). It adds moving grass on the game's maps and
+// "Visuals": an engine module for MHGU Recomp (Windows and Linux, x64). It adds moving grass on the game's maps and
 // picture filters (cel shading, painting, ink, colours ..).
 //
 // It changes none of the port's files. The port draws with Vulkan; the module puts its own functions (h_vk...) in front
@@ -20,47 +20,96 @@
 //
 // Parts of this file: game memory, settings, the port's Vulkan calls, a handle map, pipelines, grass shaders, constants
 // of a draw, the frame's state, grass data, drawing the grass, hooks while drawing, start. In files of their own: the
-// screen stage (post.c.inc, post.h) and the section in the Forge menu (menu.c.inc).
+// screen stage (post.c.inc, post.h), the section in the Forge menu (menu.c.inc), and what differs between Windows and Linux
+// (windows.c.inc, linux.c.inc).
 //
 // Distances are in game units: 100 units = 1 metre. Matrices are the game's: 16 floats, a point is multiplied from the
 // left (x, y, z, 1), so the columns give screen x, y, depth and w.
+#ifndef _WIN32
+#define _GNU_SOURCE
+#endif
 #include <math.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include "engine_module_api.h"
 
 static const MhguHost *H;       // what the port offers a module: its log, its version
-static char mod_dir[MAX_PATH];  // the module's own folder
 #define LOG(...) H->log("[visuals] " __VA_ARGS__)
 
 // Something that is made in the background: a grass pipeline, an area's grass.
 enum { NOT_STARTED, IN_PROGRESS, READY, FAILED };
 
-static void run_in_background(LPTHREAD_START_ROUTINE function, void *argument, SIZE_T stack_size) {
-    HANDLE thread = CreateThread(NULL, stack_size, function, argument, 0, NULL);
-    if (thread) CloseHandle(thread);
+// ======================================== what the system does
+// windows.c.inc and linux.c.inc both have these:
+//   PATH_SIZE                         enough for the path of the module's folder
+//   this_thread()                     which thread runs this (a ThreadId)
+//   run_in_background(function, argument)
+//   lock_maps(), unlock_maps()        one lock for everything several threads use
+//   read_memory(address, out, size)   copies memory of this process; false where there is none
+//   seconds_now(), milliseconds_now()
+//   file_time(path)                   when it was last written (any unit), 0 = no such file
+//   replace_file(new_path, path)      renames; a file that has the name already is replaced
+//   list_files(folder, found)         calls found(file_name) for each
+//   keys_start(), key_is_down(key)    is it held down in the game's window? KEY_F1 to KEY_F12 work on both
+//   port_export(name), vulkan_function(name)
+//                                     the address of something the port exports, of a Vulkan function; NULL = none
+//   symbols_open(), symbol_address(name), symbols_close()
+//                                     the same for what the port does not export: by its name in the exe's symbol table
+//   hook_import(name, replacement, &original), undo_imports()
+//                                     the port's calls of a Vulkan function go to the replacement
+//   redirect(function, replacement)   whoever calls the function runs the replacement instead
+//   hook_function(function, replacement)
+//                                     the same, but returns a function that still does what the old one did (NULL: not
+//                                     possible, nothing changed)
+enum { KEY_F1 = 0x70, KEY_F6 = KEY_F1 + 5, KEY_F12 = KEY_F1 + 11 };  // Windows key numbers, as in visuals.ini
+
+// How many bytes of machine code at the start of a function (at least `needed`) can also run at another address: whole
+// instructions, and only kinds that functions start with. 0: there is another kind among them.
+static int movable_instruction(const uint8_t *p) {
+    if (!memcmp(p, "\xF3\x0F\x1E\xFA", 4)) return 4;           // endbr64
+    if (!memcmp(p, "\x64\x48\x89", 3) && (p[3] & 0xC7) == 0x04 && p[4] == 0x25) return 9;  // mov fs:[number], register
+    int prefix = (*p & 0xF0) == 0x40;                           // REX
+    const uint8_t *op = p + prefix;
+    bool registers_only = op[1] >= 0xC0;
+    if ((*op & 0xF8) == 0x50) return prefix + 1;                // push register
+    if (op[0] == 0x83 && op[1] == 0xEC) return prefix + 3;      // sub rsp, small number
+    if (op[0] == 0x81 && op[1] == 0xEC) return prefix + 6;      // sub rsp, number
+    if ((op[0] == 0x89 || op[0] == 0x8B) && registers_only) return prefix + 2;                    // mov
+    if ((op[0] == 0x31 || op[0] == 0x33 || op[0] == 0x85) && registers_only) return prefix + 2;   // xor, test
+    return 0;
 }
+static int movable_bytes(const uint8_t *function, int needed) {
+    int bytes = 0;
+    while (bytes < needed) {
+        int length = movable_instruction(function + bytes);
+        if (!length) return 0;
+        bytes += length;
+    }
+    return bytes;
+}
+
+#ifdef _WIN32
+#include "windows.c.inc"
+#else
+#include "linux.c.inc"
+#endif
+
+static char mod_dir[PATH_SIZE];  // the module's own folder
 
 // ======================================== the game's memory
 #define GUEST_BASE 0x10000000000ull  // where the port puts the game's 32-bit memory
 #define MAIN_BASE 0x00200000u        // where the game's program ("main") starts in it
 typedef uint32_t __attribute__((aligned(1), may_alias)) u32u;
 
-// Reads the game's memory; false (and zeros) where there is none. Never ask VirtualQuery first: it walks every page of
-// the region, 1 ms for each 512 MB in use, and did so several times a frame (no measurable FPS difference in the game,
-// though).
+// Reads the game's memory; false (and zeros) where there is none.
 static bool read_game(uint32_t address, void *out, uint32_t size) {
-    SIZE_T got = 0;
-    if (address >= 0x1000u && address < 0xFFFFF000u) {
-        const void *host_address = (const void *)(uintptr_t)(GUEST_BASE + address);
-        if (ReadProcessMemory(GetCurrentProcess(), host_address, out, size, &got) && got == size) return true;
-    }
+    bool possible = address >= 0x1000u && address < 0xFFFFF000u;
+    if (possible && read_memory((const void *)(uintptr_t)(GUEST_BASE + address), out, size)) return true;
     memset(out, 0, size);
     return false;
 }
@@ -118,7 +167,7 @@ static const Settings defaults = {
     .cel_target = CEL_CHARACTERS,
     .saturation = 1,
     .contrast = 1,
-    .filter_key = VK_F6,
+    .filter_key = KEY_F6,
 };
 static Settings C;  // the settings in use
 
@@ -179,15 +228,14 @@ static void keep_in_range(void) {
     if (C.cel_target < CEL_EVERYTHING || C.cel_target > CEL_CHARACTERS) C.cel_target = defaults.cel_target;
 }
 
-static char ini_path[MAX_PATH + 32];
-static FILETIME ini_time;  // when the version last read or written here was saved
+static char ini_path[PATH_SIZE + 32];
+static uint64_t ini_time;  // when the version last read or written here was saved
 
 // Reads visuals.ini if it was changed since the last time.
 static void read_ini(void) {
-    WIN32_FILE_ATTRIBUTE_DATA info;
-    if (!GetFileAttributesExA(ini_path, GetFileExInfoStandard, &info)) return;
-    if (!CompareFileTime(&info.ftLastWriteTime, &ini_time)) return;
-    ini_time = info.ftLastWriteTime;
+    uint64_t time = file_time(ini_path);
+    if (!time || time == ini_time) return;
+    ini_time = time;
     FILE *file = fopen(ini_path, "r");
     if (!file) return;
 
@@ -216,7 +264,7 @@ static void write_setting(FILE *file, size_t key) {
 // Writes the settings into visuals.ini. Its other lines (the explanations) stay; a setting it does not have is added at
 // the end. Everything goes into a second file first, which then takes its place: a crash cannot leave half a file.
 static void write_ini(void) {
-    char new_path[MAX_PATH + 40];
+    char new_path[PATH_SIZE + 40];
     snprintf(new_path, sizeof new_path, "%s.new", ini_path);
     FILE *new_file = fopen(new_path, "w");
     if (!new_file) {
@@ -244,19 +292,18 @@ static void write_ini(void) {
     }
     bool complete = !ferror(new_file);
     if (fclose(new_file)) complete = false;
-    if (!complete || !MoveFileExA(new_path, ini_path, MOVEFILE_REPLACE_EXISTING)) {
+    if (!complete || !replace_file(new_path, ini_path)) {
         LOG("visuals.ini cannot be written\n");
         return;
     }
-    WIN32_FILE_ATTRIBUTE_DATA info;  // (what was just written need not be read again)
-    if (GetFileAttributesExA(ini_path, GetFileExInfoStandard, &info)) ini_time = info.ftLastWriteTime;
+    ini_time = file_time(ini_path);  // (what was just written need not be read again)
 }
 
 // The menu (on the game's thread) and the filter key change the settings directly and then call this.
 static _Atomic bool unsaved;
 static _Atomic uint64_t last_change;  // milliseconds
 static void settings_changed(void) {
-    atomic_store(&last_change, GetTickCount64());
+    atomic_store(&last_change, milliseconds_now());
     atomic_store(&unsaved, true);
 }
 
@@ -265,7 +312,7 @@ static void settings_changed(void) {
 static void sync_ini(void) {
     if (!atomic_load(&unsaved)) {
         read_ini();
-    } else if (GetTickCount64() - atomic_load(&last_change) > 500) {
+    } else if (milliseconds_now() - atomic_load(&last_change) > 500) {
         atomic_store(&unsaved, false);
         write_ini();
     }
@@ -279,10 +326,7 @@ static bool screen_stage_wanted(void) {
 // The filter key (F6) takes the next filter, while the game's window is the active one.
 static void check_filter_key(void) {
     static bool was_down;
-    DWORD active_process = 0;
-    GetWindowThreadProcessId(GetForegroundWindow(), &active_process);
-    bool down = C.filter_key > 0 && C.filter_key < 256 && active_process == GetCurrentProcessId() &&
-                (GetAsyncKeyState(C.filter_key) & 0x8000);
+    bool down = C.filter_key > 0 && C.filter_key < 256 && key_is_down(C.filter_key);
     if (down && !was_down) {
         C.filter = (C.filter + 1) % FILTER_COUNT;
         LOG("filter %d (%s)\n", C.filter, filter_name[C.filter]);
@@ -292,7 +336,6 @@ static void check_filter_key(void) {
 }
 
 // ======================================== the port and its Vulkan calls
-static HMODULE exe;
 static struct {
     VkInstance inst;
     VkPhysicalDevice phys;
@@ -386,7 +429,6 @@ typedef struct {
     void **v;         // values
     uint32_t cap, n;  // places, used places
 } Map;
-static CRITICAL_SECTION mlock;
 
 // The place of a key: where it is, or the free place where it belongs.
 static uint32_t mslot(const Map *m, uint64_t key) {
@@ -410,22 +452,22 @@ static void mgrow(Map *m) {
 }
 static void mput(Map *m, uint64_t key, void *value) {
     if (!key) return;
-    EnterCriticalSection(&mlock);
+    lock_maps();
     if (m->n * 2 >= m->cap) mgrow(m);
     uint32_t slot = mslot(m, key);
     if (!m->k[slot]) m->n++;
     m->k[slot] = key;
     m->v[slot] = value;
-    LeaveCriticalSection(&mlock);
+    unlock_maps();
 }
 static void *mget(Map *m, uint64_t key) {
     void *value = NULL;
-    EnterCriticalSection(&mlock);
+    lock_maps();
     if (m->cap && key) {
         uint32_t slot = mslot(m, key);
         if (m->k[slot]) value = m->v[slot];
     }
-    LeaveCriticalSection(&mlock);
+    unlock_maps();
     return value;
 }
 
@@ -1008,7 +1050,7 @@ static char *make_fs(const char *ground_text) {
 // ---- the grass pipeline: a copy of the ground's with those shaders
 // (Debug = 1) Writes a shader's text into the module's folder.
 static void write_debug_file(const char *file_name, const char *text) {
-    char path[MAX_PATH + 48];
+    char path[PATH_SIZE + 48];
     snprintf(path, sizeof path, "%s/%s", mod_dir, file_name);
     FILE *file = fopen(path, "w");
     if (!file) return;
@@ -1106,7 +1148,7 @@ static bool create_grass_pipeline(PipeInfo *p, const LayoutSets *ground_layout, 
 }
 
 // Makes the grass pipeline of a ground pipeline (PipeInfo). Runs on a thread of its own: compiling takes a while.
-static DWORD WINAPI build_grass(void *argument) {
+static void build_grass(void *argument) {
     PipeInfo *p = argument;
     bool draws_picture = p->attachment_count > 0;
     if (C.debug && p->pixel_shader && !p->pixel_shader->textured) {
@@ -1130,13 +1172,12 @@ static DWORD WINAPI build_grass(void *argument) {
     if (!vertex_module || (draws_picture && !pixel_module) || !layout) {
         LOG("grass shader failed (vs %d fs %d layout %d)\n", !!vertex_module, !!pixel_module, !!layout);
         atomic_store(&p->state, FAILED);
-        return 0;
+        return;
     }
     bool ok = create_grass_pipeline(p, layout, vertex_module, pixel_module);
     LOG("grass pipeline (%s, %u-byte vertices): %s\n", draws_picture ? "picture" : "depth", p->stride,
         ok ? "ready" : "failed");
     atomic_store(&p->state, ok ? READY : FAILED);
-    return 0;
 }
 
 // ======================================== the constants of a draw (the port's matrices)
@@ -1237,7 +1278,8 @@ static struct {
     double time;  // seconds since the first frame
     // the command buffer the game's frame is recorded into, and the thread that records it
     VkCommandBuffer command_buffer;
-    DWORD thread;
+    ThreadId thread;
+    bool thread_known;
     // what the port has bound: read by the module, and put back after its own draws
     PipeInfo *ground;  // about the bound pipeline, NULL if it does not draw ground-like meshes
     VkPipeline pipeline;
@@ -1273,7 +1315,7 @@ static struct {
 // generation several per game frame, also in the middle of a recording). So what has to stay the same during a frame
 // (clock, settings, depth picture ..) changes in new_frame only, and only what the recording thread binds is noted
 // (MINE).
-#define MINE (!F.thread || GetCurrentThreadId() == F.thread)
+#define MINE (!F.thread_known || this_thread() == F.thread)
 static void new_frame(void);
 
 #define FRAMES_UNUSED 20000  // what was not used for so many frames (some minutes) is freed
@@ -1395,7 +1437,7 @@ typedef struct {
 static Area *areas;
 static int nareas;
 static Area *cur;  // the area on screen, if its grass is ready
-static char grass_dir[MAX_PATH + 8];
+static char grass_dir[PATH_SIZE + 8];
 
 // Fills in each tuft's rank in its cell (0 to 1; the file has 0 there): with distance the last ones shrink into the
 // ground before they are left out. It is the fourth byte of grass_tuft.
@@ -1439,7 +1481,7 @@ static bool read_meshes(Area *area, FILE *file) {
 
 // Reads an area's file: at the start only what is needed to recognise the area, with_grass when it is on screen.
 static bool area_read(Area *area, bool with_grass) {
-    char path[MAX_PATH + 64];
+    char path[PATH_SIZE + 64];
     snprintf(path, sizeof path, "%s/%s.bin", grass_dir, area->name);
     FILE *file = fopen(path, "rb");
     if (!file) return false;
@@ -1461,25 +1503,25 @@ static bool area_read(Area *area, bool with_grass) {
 }
 
 // Finds the grass files.
+static void area_add(const char *file_name) {
+    size_t length = strlen(file_name);
+    if (length < 5 || strcmp(file_name + length - 4, ".bin")) return;
+    areas = realloc(areas, (size_t)(nareas + 1) * sizeof *areas);
+    Area *area = &areas[nareas];
+    memset(area, 0, sizeof *area);
+    snprintf(area->name, sizeof area->name, "%.*s", (int)length - 4, file_name);
+    if (area_read(area, false)) nareas++;
+}
+static int by_name(const void *a, const void *b) {  // (Linux lists a folder in no particular order)
+    return strcmp(((const Area *)a)->name, ((const Area *)b)->name);
+}
 static void areas_init(void) {
     const char *test_dir = getenv("VISUALS_GRASS_DIR");  // (for testing)
     if (test_dir && *test_dir) snprintf(grass_dir, sizeof grass_dir, "%s", test_dir);
     else snprintf(grass_dir, sizeof grass_dir, "%s/grass", mod_dir);
-    char pattern[MAX_PATH + 64];
-    snprintf(pattern, sizeof pattern, "%s/*.bin", grass_dir);
-    WIN32_FIND_DATAA found;
-    HANDLE search = FindFirstFileA(pattern, &found);
-    if (search == INVALID_HANDLE_VALUE) return;
-    do {
-        areas = realloc(areas, (size_t)(nareas + 1) * sizeof *areas);
-        Area *area = &areas[nareas];
-        memset(area, 0, sizeof *area);
-        int name_length = (int)strlen(found.cFileName) - 4;  // without ".bin"
-        snprintf(area->name, sizeof area->name, "%.*s", name_length, found.cFileName);
-        if (area_read(area, false)) nareas++;
-    } while (FindNextFileA(search, &found));
-    FindClose(search);
-    LOG("grass for %d areas\n", nareas);
+    list_files(grass_dir, area_add);
+    if (nareas) qsort(areas, (size_t)nareas, sizeof *areas, by_name);
+    if (nareas) LOG("grass for %d areas\n", nareas);
 }
 
 // ---- the grass on the GPU
@@ -1555,10 +1597,9 @@ static bool area_upload(Area *area) {
     LOG("%s: %u tufts of grass on %u meshes\n", area->name, tufts, area->mesh_count);
     return true;
 }
-static DWORD WINAPI area_load(void *argument) {
+static void area_load(void *argument) {
     Area *area = argument;
     atomic_store(&area->state, area_upload(area) ? READY : FAILED);
-    return 0;
 }
 static void area_free(Area *area) {
     d_vkDestroyBuffer(g_vk->dev, area->buf, NULL);
@@ -1617,7 +1658,7 @@ static void area_pick(void) {
         best->used = F.frame;
         if (atomic_load(&best->state) == NOT_STARTED) {
             atomic_store(&best->state, IN_PROGRESS);
-            run_in_background(area_load, best, 0);
+            run_in_background(area_load, best);
         }
         if (atomic_load(&best->state) != READY) best = NULL;
         else if (best != cur) LOG("area %s (%.0f%% of its meshes seen)\n", best->name, best_part * 100);
@@ -1813,7 +1854,7 @@ static bool draw_grass(VkCommandBuffer cb, PipeInfo *ground, const GrassMesh *me
     int state = atomic_load(&ground->state);
     if (state == NOT_STARTED) {
         atomic_store(&ground->state, IN_PROGRESS);
-        run_in_background(build_grass, ground, 1 << 20);
+        run_in_background(build_grass, ground);
         return false;
     }
     if (state != READY || mesh->stride != ground->stride + GRASS_BYTES) return false;
@@ -1854,11 +1895,11 @@ static bool draw_grass(VkCommandBuffer cb, PipeInfo *ground, const GrassMesh *me
 
 static void VKAPI_CALL h_vkDestroyImage(VkDevice dev, VkImage image, const VkAllocationCallbacks *allocator) {
     // The port changes its resolution: what the screen stage has for this picture is of no more use.
-    EnterCriticalSection(&mlock);
+    lock_maps();
     for (int i = 0; i < nposts; i++) {
         if (image && (posts[i].colour == image || posts[i].depth == image)) posts[i].dead = true;
     }
-    LeaveCriticalSection(&mlock);
+    unlock_maps();
     r_vkDestroyImage(dev, image, allocator);
 }
 
@@ -1992,7 +2033,8 @@ static void VKAPI_CALL h_vkCmdBeginRenderPass(VkCommandBuffer cb, const VkRender
     // The first pass with depth in a new command buffer: the game's next frame starts.
     if (target && target->depth_index >= 0 && cb != F.command_buffer) {
         F.command_buffer = cb;
-        F.thread = GetCurrentThreadId();
+        F.thread = this_thread();
+        F.thread_known = true;
         new_frame();
     }
 #else
@@ -2032,14 +2074,9 @@ static void VKAPI_CALL h_vkCmdEndRenderPass(VkCommandBuffer cb) {
 
 // ---- once a frame
 static void new_frame(void) {
-    static LARGE_INTEGER ticks_per_second, start;
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    if (!ticks_per_second.QuadPart) {
-        QueryPerformanceFrequency(&ticks_per_second);
-        start = now;
-    }
-    F.time = (double)(now.QuadPart - start.QuadPart) / (double)ticks_per_second.QuadPart;
+    static double start;
+    if (!start) start = seconds_now();
+    F.time = seconds_now() - start;
 
     F.last_scene_depth = F.scene_depth;
     F.last_stage_depth = F.stage_depth;
@@ -2073,71 +2110,6 @@ static VkResult VKAPI_CALL h_vkQueuePresentKHR(VkQueue queue, const VkPresentInf
 }
 
 // ======================================== start: putting the hooks in place
-// The exe has a table of the Vulkan functions it imports; the port calls them through it. Changing an entry redirects
-// the call. The changes are remembered, so that they can be undone if the module cannot run after all.
-static struct {
-    void **slot;
-    void *original;
-} changed_imports[64];
-static int changed_import_count;
-
-static bool hook_import(const char *function_name, void *replacement, void **original) {
-    BYTE *base = (BYTE *)exe;
-    IMAGE_NT_HEADERS *headers = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
-    IMAGE_DATA_DIRECTORY *imports = &headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!imports->VirtualAddress) return false;
-    IMAGE_IMPORT_DESCRIPTOR *dll = (IMAGE_IMPORT_DESCRIPTOR *)(base + imports->VirtualAddress);
-    for (; dll->Name; dll++) {
-        if (_stricmp((const char *)(base + dll->Name), "vulkan-1.dll")) continue;
-        // Two lists side by side: the functions' names, and their addresses (what the exe calls).
-        DWORD names = dll->OriginalFirstThunk ? dll->OriginalFirstThunk : dll->FirstThunk;
-        IMAGE_THUNK_DATA *name = (IMAGE_THUNK_DATA *)(base + names);
-        IMAGE_THUNK_DATA *address = (IMAGE_THUNK_DATA *)(base + dll->FirstThunk);
-        for (; name->u1.AddressOfData; name++, address++) {
-            if (IMAGE_SNAP_BY_ORDINAL(name->u1.Ordinal)) continue;
-            IMAGE_IMPORT_BY_NAME *import = (IMAGE_IMPORT_BY_NAME *)(base + name->u1.AddressOfData);
-            if (strcmp(import->Name, function_name)) continue;
-            void **slot = (void **)&address->u1.Function;
-            DWORD old_protection;
-            if (!VirtualProtect(slot, 8, PAGE_READWRITE, &old_protection)) return false;
-            *original = *slot;
-            changed_imports[changed_import_count].slot = slot;
-            changed_imports[changed_import_count].original = *original;
-            changed_import_count++;
-            *slot = replacement;
-            VirtualProtect(slot, 8, old_protection, &old_protection);
-            return true;
-        }
-    }
-    return false;
-}
-static void undo_imports(void) {
-    while (changed_import_count) {
-        changed_import_count--;
-        void **slot = changed_imports[changed_import_count].slot;
-        DWORD old_protection;
-        if (!VirtualProtect(slot, 8, PAGE_READWRITE, &old_protection)) continue;
-        *slot = changed_imports[changed_import_count].original;
-        VirtualProtect(slot, 8, old_protection, &old_protection);
-    }
-}
-
-#define JUMP_SIZE 14
-static void write_jump(void *at, const void *to) {  // "jmp [rip+0]", followed by the address
-    uint8_t jump[JUMP_SIZE] = {0xFF, 0x25};
-    memcpy(jump + 6, &to, 8);
-    memcpy(at, jump, sizeof jump);
-}
-// Whoever calls the function runs the replacement instead.
-static bool redirect(void *function, void *replacement) {
-    DWORD old_protection;
-    if (!VirtualProtect(function, JUMP_SIZE, PAGE_EXECUTE_READWRITE, &old_protection)) return false;
-    write_jump(function, replacement);
-    VirtualProtect(function, JUMP_SIZE, old_protection, &old_protection);
-    FlushInstructionCache(GetCurrentProcess(), function, JUMP_SIZE);
-    return true;
-}
-
 #include "menu.c.inc"
 
 MHGU_ENGINE_MODULE_EXPORT const uint32_t mhgu_engine_module_api = MHGU_ENGINE_MODULE_API;
@@ -2146,19 +2118,14 @@ MHGU_ENGINE_MODULE_EXPORT const uint32_t mhgu_engine_module_api = MHGU_ENGINE_MO
 MHGU_ENGINE_MODULE_EXPORT bool mhgu_engine_module_entry(const MhguHost *host, MhguEngineModule *out) {
     H = host;
     snprintf(mod_dir, sizeof mod_dir, "%s", host->module_dir);
-    InitializeCriticalSection(&mlock);
 
-    exe = GetModuleHandleA(NULL);
-    g_vk = (void *)GetProcAddress(exe, "g_vk");
-    p_spirv_ex = (void *)GetProcAddress(exe, "vk_glsl_to_spirv_stage_ex");
-    p_compile = (void *)GetProcAddress(exe, "vk_compile_glsl");
-    void *glsl_to_spirv = (void *)GetProcAddress(exe, "vk_glsl_to_spirv");
-    HMODULE vulkan = GetModuleHandleA("vulkan-1.dll");
-    if (vulkan) {
-        p_gdpa = (void *)GetProcAddress(vulkan, "vkGetDeviceProcAddr");
-        p_memprops = (void *)GetProcAddress(vulkan, "vkGetPhysicalDeviceMemoryProperties");
-        p_fmtprops = (void *)GetProcAddress(vulkan, "vkGetPhysicalDeviceFormatProperties");
-    }
+    g_vk = port_export("g_vk");
+    p_spirv_ex = port_export("vk_glsl_to_spirv_stage_ex");
+    p_compile = port_export("vk_compile_glsl");
+    void *glsl_to_spirv = port_export("vk_glsl_to_spirv");
+    p_gdpa = vulkan_function("vkGetDeviceProcAddr");
+    p_memprops = vulkan_function("vkGetPhysicalDeviceMemoryProperties");
+    p_fmtprops = vulkan_function("vkGetPhysicalDeviceFormatProperties");
     if (!g_vk || !p_spirv_ex || !p_compile || !glsl_to_spirv || !p_gdpa || !p_memprops || !p_fmtprops) {
         LOG("this build of the port (%s) is not known: not loaded\n", host->port_version);
         return false;
@@ -2172,6 +2139,12 @@ MHGU_ENGINE_MODULE_EXPORT bool mhgu_engine_module_entry(const MhguHost *host, Mh
     }
     HOOKS(X)
 #undef X
+    uint32_t test = 0;  // (some sandboxes forbid it; nothing works without)
+    if (!read_memory(&nareas, &test, sizeof test)) {
+        LOG("the system does not let the module read the game's memory: not loaded\n");
+        undo_imports();
+        return false;
+    }
     if (!redirect(glsl_to_spirv, (void *)my_glsl_to_spirv)) {
         undo_imports();
         return false;
@@ -2179,6 +2152,7 @@ MHGU_ENGINE_MODULE_EXPORT bool mhgu_engine_module_entry(const MhguHost *host, Mh
     snprintf(ini_path, sizeof ini_path, "%s/visuals.ini", mod_dir);
     C = defaults;
     read_ini();
+    keys_start();
     menu_start();
     areas_init();
     out->name = "Visuals (grass, filters)";
