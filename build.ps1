@@ -12,9 +12,8 @@ $ok = $LASTEXITCODE -eq 0
 Pop-Location
 if (-not $ok) { exit 1 }
 if ($dst) {
-    New-Item -ItemType Directory -Force "$dst\visuals\grass" | Out-Null
+    New-Item -ItemType Directory -Force "$dst\visuals" | Out-Null
     Copy-Item "$PSScriptRoot\visuals.dll" "$dst\visuals" -Force
-    Copy-Item "$PSScriptRoot\grass\*.bin" "$dst\visuals\grass" -Force
     if (-not (Test-Path "$dst\visuals\visuals.ini")) { Copy-Item "$PSScriptRoot\visuals.ini" "$dst\visuals" }
     "installed; it loads only when $dst\enabled.txt has the line: visuals"
 }

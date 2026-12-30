@@ -49,12 +49,12 @@ enum { NOT_STARTED, IN_PROGRESS, READY, FAILED };
 //   PATH_SIZE                         enough for the path of the module's folder
 //   this_thread()                     which thread runs this (a ThreadId)
 //   run_in_background(function, argument)
+//   step_back()                       this thread only gets the time that others leave
 //   lock_maps(), unlock_maps()        one lock for everything several threads use
 //   read_memory(address, out, size)   copies memory of this process; false where there is none
 //   seconds_now(), milliseconds_now()
 //   file_time(path)                   when it was last written (any unit), 0 = no such file
 //   replace_file(new_path, path)      renames; a file that has the name already is replaced
-//   list_files(folder, found)         calls found(file_name) for each
 //   keys_start(), key_is_down(key)    is it held down in the game's window? KEY_F1 to KEY_F12 work on both
 //   port_export(name), vulkan_function(name)
 //                                     the address of something the port exports, of a Vulkan function; NULL = none
@@ -762,7 +762,7 @@ static VkResult VKAPI_CALL h_vkCreateGraphicsPipelines(VkDevice dev, VkPipelineC
 #define LOD_B 1000
 #define LOD_C 1000  // from C to D 4 of 10 tufts shrink away and the others get wider
 #define LOD_D 2400
-#define GRASS_BYTES 8  // what the grass files add to the ground's vertex: grass_tuft and grass_ground
+#define GRASS_BYTES 8  // what a tuft adds to the ground's vertex: grass_tuft and grass_ground
 #define AS_TEXT_(x) #x
 #define AS_TEXT(x) AS_TEXT_(x)
 
@@ -1395,134 +1395,39 @@ static bool draw_at_origin(void) {
     return true;
 }
 
-// ======================================== grass data (grass/<area>.bin, one file for each map area)
-// A file has: "GRS1", number of meshes, number of index counts; the index counts of the area's ground-like meshes; then
-// for each mesh with grass the first 24 bytes of GrassMesh, its cells and its tufts.
-#define GRASS_FILE_MAGIC 0x31535247  // "GRS1"
-#define MAX_INDEX_COUNT 65536
+// ======================================== the grass of a map area (planted by plant.c.inc)
 typedef struct {  // a square of ground: drawn or left out as a whole
     float lo[3], hi[3];
     uint32_t first, count;  // its tufts
 } Cell;
-typedef struct {
-    // as in the file
+typedef struct {  // the grass on one mesh of the ground
     uint32_t index_count;  // of the ground mesh: this is how a draw is recognised
-    uint32_t vertex_count;
-    uint32_t stride;  // bytes per tuft: a vertex of the ground mesh and GRASS_BYTES more
-    uint32_t blend;
+    uint32_t stride;       // bytes per tuft: a vertex of the ground mesh and GRASS_BYTES more
     uint32_t cell_count;
     uint32_t tuft_count;
-    // added when loading
     Cell *cells;
     uint32_t offset;     // where its tufts start in the area's data
     uint32_t last_pass;  // F.pass when it was last drawn: once a pass is enough
     uint32_t reported;   // (Debug = 1) the log already says why it is not drawn
 } GrassMesh;
-#define MESH_FILE_BYTES 24
-_Static_assert(offsetof(GrassMesh, cells) == MESH_FILE_BYTES, "GrassMesh must start as in the file");
 
 typedef struct {
-    char name[32];  // like m01a00d: map 1, area 0, day (n = night)
-    uint32_t index_count_total;
-    uint32_t *index_counts;  // of all its ground-like meshes: how the area is recognised
+    char name[32];           // like m01a00d: map 1, area 0, day (n = night)
+    _Atomic uint32_t model;  // the ground's model in the game's memory
     uint32_t mesh_count;
     GrassMesh *meshes;
-    uint8_t *data;  // cells and tufts, as in the file
+    uint8_t *data;  // the tufts, until they are on the GPU
     uint32_t size;
-    VkBuffer buf;   // the same data for the GPU, then the blades' indices (index_at)
+    VkBuffer buf;   // the tufts, then the blades' indices (index_at)
     VkDeviceMemory mem;
-    _Atomic int state;  // NOT_STARTED to FAILED
+    _Atomic int state;  // NOT_STARTED (free) to FAILED
     uint64_t used;      // the last frame it was on screen
 } Area;
-static Area *areas;
-static int nareas;
+#define AREA_COUNT 32  // more than a map has
+static Area areas[AREA_COUNT];
 static Area *cur;  // the area on screen, if its grass is ready
-static char grass_dir[PATH_SIZE + 8];
 
-// Fills in each tuft's rank in its cell (0 to 1; the file has 0 there): with distance the last ones shrink into the
-// ground before they are left out. It is the fourth byte of grass_tuft.
-static void fill_ranks(uint8_t *tufts, const GrassMesh *mesh) {
-    for (uint32_t c = 0; c < mesh->cell_count; c++) {
-        const Cell *cell = &mesh->cells[c];
-        for (uint32_t k = 0; k < cell->count && cell->first + k < mesh->tuft_count; k++) {
-            uint8_t *end_of_tuft = tufts + (size_t)(cell->first + k) * mesh->stride + mesh->stride;
-            end_of_tuft[3 - GRASS_BYTES] = (uint8_t)((uint64_t)k * 255 / cell->count);
-        }
-    }
-}
-
-// Reads the rest of the file: cells and tufts of all meshes.
-static bool read_meshes(Area *area, FILE *file) {
-    long start = ftell(file);
-    fseek(file, 0, SEEK_END);
-    area->size = (uint32_t)(ftell(file) - start);
-    area->data = malloc(area->size);
-    fseek(file, start, SEEK_SET);
-    bool ok = fread(area->data, 1, area->size, file) == area->size;
-    area->meshes = calloc(area->mesh_count, sizeof *area->meshes);
-    if (!ok) return false;
-
-    uint8_t *read = area->data;
-    const uint8_t *end = area->data + area->size;
-    for (uint32_t i = 0; i < area->mesh_count; i++) {
-        GrassMesh *mesh = &area->meshes[i];
-        if (read + MESH_FILE_BYTES > end) return false;
-        memcpy(mesh, read, MESH_FILE_BYTES);
-        read += MESH_FILE_BYTES;
-        mesh->cells = (Cell *)read;
-        read += mesh->cell_count * sizeof(Cell);
-        mesh->offset = (uint32_t)(read - area->data);
-        read += (size_t)mesh->tuft_count * mesh->stride;
-        if (read > end) return false;
-        fill_ranks(area->data + mesh->offset, mesh);
-    }
-    return true;
-}
-
-// Reads an area's file: at the start only what is needed to recognise the area, with_grass when it is on screen.
-static bool area_read(Area *area, bool with_grass) {
-    char path[PATH_SIZE + 64];
-    snprintf(path, sizeof path, "%s/%s.bin", grass_dir, area->name);
-    FILE *file = fopen(path, "rb");
-    if (!file) return false;
-    uint32_t header[3];  // magic, number of meshes, number of index counts
-    bool ok = fread(header, 4, 3, file) == 3 && header[0] == GRASS_FILE_MAGIC && header[1] < 256 &&
-              header[2] < MAX_INDEX_COUNT;
-    if (ok && !area->index_counts) {
-        area->mesh_count = header[1];
-        area->index_count_total = header[2];
-        area->index_counts = malloc(area->index_count_total * 4 + 4);
-        ok = fread(area->index_counts, 4, area->index_count_total, file) == area->index_count_total;
-    } else if (ok) {
-        fseek(file, (long)header[2] * 4, SEEK_CUR);
-    }
-    if (ok && with_grass && !area->meshes) ok = read_meshes(area, file);
-    fclose(file);
-    if (!ok) LOG("grass/%s.bin cannot be read\n", area->name);
-    return ok;
-}
-
-// Finds the grass files.
-static void area_add(const char *file_name) {
-    size_t length = strlen(file_name);
-    if (length < 5 || strcmp(file_name + length - 4, ".bin")) return;
-    areas = realloc(areas, (size_t)(nareas + 1) * sizeof *areas);
-    Area *area = &areas[nareas];
-    memset(area, 0, sizeof *area);
-    snprintf(area->name, sizeof area->name, "%.*s", (int)length - 4, file_name);
-    if (area_read(area, false)) nareas++;
-}
-static int by_name(const void *a, const void *b) {  // (Linux lists a folder in no particular order)
-    return strcmp(((const Area *)a)->name, ((const Area *)b)->name);
-}
-static void areas_init(void) {
-    const char *test_dir = getenv("VISUALS_GRASS_DIR");  // (for testing)
-    if (test_dir && *test_dir) snprintf(grass_dir, sizeof grass_dir, "%s", test_dir);
-    else snprintf(grass_dir, sizeof grass_dir, "%s/grass", mod_dir);
-    list_files(grass_dir, area_add);
-    if (nareas) qsort(areas, (size_t)nareas, sizeof *areas, by_name);
-    if (nareas) LOG("grass for %d areas\n", nareas);
-}
+#include "plant.c.inc"
 
 // ---- the grass on the GPU
 // The number of a memory type. bits: which types are allowed. It must have the properties "want", and "nice" too if
@@ -1557,14 +1462,12 @@ static void fill_blade_indices(uint16_t *indices) {
         for (int i = 0; i < FAR_INDICES; i++) far_blade[i] = (uint16_t)(blade * BLADE_CORNERS + far_corners[i]);
     }
 }
-// Where the blades' indices are in the area's buffer: behind the data, at a multiple of 4.
+// Where the blades' indices are in the area's buffer: behind the tufts, at a multiple of 4.
 static uint32_t index_at(const Area *area) {
     return (area->size + 3) & ~3u;
 }
 
 static bool area_upload(Area *area) {
-    if (area->buf) return true;
-    if (!area_read(area, true)) return false;
     VkBufferCreateInfo buffer_info = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = index_at(area) + BLADE_INDEX_COUNT * sizeof(uint16_t),
@@ -1591,86 +1494,93 @@ static bool area_upload(Area *area) {
     }
     memcpy(mapped, area->data, area->size);
     fill_blade_indices((uint16_t *)((uint8_t *)mapped + index_at(area)));
-
-    uint32_t tufts = 0;
-    for (uint32_t i = 0; i < area->mesh_count; i++) tufts += area->meshes[i].tuft_count;
-    LOG("%s: %u tufts of grass on %u meshes\n", area->name, tufts, area->mesh_count);
     return true;
 }
-static void area_load(void *argument) {
-    Area *area = argument;
-    atomic_store(&area->state, area_upload(area) ? READY : FAILED);
-}
 static void area_free(Area *area) {
-    d_vkDestroyBuffer(g_vk->dev, area->buf, NULL);
-    d_vkFreeMemory(g_vk->dev, area->mem, NULL);
+    if (area->buf) d_vkDestroyBuffer(g_vk->dev, area->buf, NULL);
+    if (area->mem) d_vkFreeMemory(g_vk->dev, area->mem, NULL);
+    for (uint32_t i = 0; i < area->mesh_count; i++) free(area->meshes[i].cells);
     free(area->meshes);
     free(area->data);
     area->buf = VK_NULL_HANDLE;
     area->mem = VK_NULL_HANDLE;
     area->meshes = NULL;
+    area->mesh_count = 0;
     area->data = NULL;
+    area->size = 0;
     atomic_store(&area->state, NOT_STARTED);
 }
 
 // ---- which area is on screen
-static uint8_t seen[MAX_INDEX_COUNT / 8];  // one bit per index count: the ground-like draws since the last look
-static void mark_seen(uint32_t index_count) {
-    if (index_count < MAX_INDEX_COUNT) seen[index_count >> 3] |= (uint8_t)(1u << (index_count & 7));
-}
-static bool was_seen(uint32_t index_count) {
-    return seen[index_count >> 3] >> (index_count & 7) & 1;
+static bool is_done(Area *area) {  // (planted, or failed: then it has no meshes)
+    return atomic_load(&area->state) >= READY;
 }
 
-// Which part (0 to 1) of an area's meshes was drawn since the last look; 0 if too few to be sure.
-static float part_seen(const Area *area) {
-    uint32_t hits = 0;
-    uint32_t total = 0;
-    for (uint32_t i = 0; i < area->index_count_total; i++) {
-        if (area->index_counts[i] >= MAX_INDEX_COUNT) continue;
-        total++;
-        hits += was_seen(area->index_counts[i]);
+static char wanted[8];           // like m01a00, without day or night
+static _Atomic int planting;     // the background thread is at work
+// In the background: finds the wanted area's ground in the game's memory and plants it, unless that was done before.
+static void find_and_plant(void *unused) {
+    (void)unused;
+    step_back();
+    char name[sizeof areas->name];
+    uint32_t model = find_area_model(wanted, name);
+    Area *area = NULL;
+    for (int i = 0; model && i < AREA_COUNT; i++) {
+        if (is_done(&areas[i]) && !strcmp(areas[i].name, name)) {  // the game has loaded it once more
+            atomic_store(&areas[i].model, model);
+            model = 0;
+        } else if (!area && atomic_load(&areas[i].state) == NOT_STARTED) {
+            area = &areas[i];
+        }
     }
-    return hits >= 4 ? (float)hits / (float)total : 0;
+    if (model && area) {
+        uint64_t start = milliseconds_now();
+        strcpy(area->name, name);
+        atomic_store(&area->model, model);
+        atomic_store(&area->state, IN_PROGRESS);
+        if (!plant_area(area)) {
+            area_free(area);  // not all of it is loaded yet: again in a moment
+        } else {
+            uint32_t tufts = 0;
+            for (uint32_t i = 0; i < area->mesh_count; i++) tufts += area->meshes[i].tuft_count;
+            bool ok = !area->mesh_count || area_upload(area);
+            free(area->data);
+            area->data = NULL;
+            if (!ok) area_free(area);
+            area->used = F.frame;
+            atomic_store(&area->state, ok ? READY : FAILED);
+            LOG("area %s: %u tufts of grass on %u meshes, planted in %u ms\n", name, tufts, area->mesh_count,
+                (unsigned)(milliseconds_now() - start));
+        }
+    }
+    atomic_store(&planting, 0);
 }
 
-// Looked at a few times a second. The game says the map and the area (sGameControl +0x48, +0x49); the meshes drawn
-// (their index counts) say whether it is loaded yet, and whether by day or by night.
+// Looked at a few times a second. The game says the map and the area (sGameControl +0x48, +0x49).
 static void area_pick(void) {
     uint32_t game_control = read_game_u32(MAIN_BASE + 0x188CA48u);
     uint32_t map_and_area = game_control ? read_game_u32(game_control + 0x48) : 0xFFFF;
-    char name[16];  // like m01a00, without day or night
-    const size_t name_length = 6;
+    char name[16];
     snprintf(name, sizeof name, "m%02ua%02u", map_and_area & 0xFF, map_and_area >> 8 & 0xFF);
 
-    Area *best = NULL;
-    float best_part = 0;
-    for (int i = 0; i < nareas; i++) {
-        if (strncmp(areas[i].name, name, name_length)) continue;
-        float part = part_seen(&areas[i]);
-        if (part >= best_part + .02f) {
-            best_part = part;
-            best = &areas[i];
+    Area *found = NULL;
+    for (int i = 0; i < AREA_COUNT; i++) {
+        Area *area = &areas[i];
+        if (!is_done(area)) continue;
+        if (!strncmp(area->name, name, 6) && is_loaded(atomic_load(&area->model), area->name)) {
+            found = area;
+            area->used = F.frame;
+        } else if (F.frame > area->used + FRAMES_UNUSED && !atomic_load(&planting)) {  // left a few minutes ago
+            area_free(area);
         }
     }
-    if (best_part < .1f) best = NULL;
-    if (best) {
-        best->used = F.frame;
-        if (atomic_load(&best->state) == NOT_STARTED) {
-            atomic_store(&best->state, IN_PROGRESS);
-            run_in_background(area_load, best);
-        }
-        if (atomic_load(&best->state) != READY) best = NULL;
-        else if (best != cur) LOG("area %s (%.0f%% of its meshes seen)\n", best->name, best_part * 100);
-    }
-    // Nothing recognised (the camera looks at the sky, say): keep the area while the game says it is still that one.
-    if (best || !cur || strncmp(cur->name, name, name_length)) cur = best;
-
-    for (int i = 0; i < nareas; i++) {  // areas left a few minutes ago
-        bool unused = F.frame > areas[i].used + FRAMES_UNUSED;
-        if (&areas[i] != cur && atomic_load(&areas[i].state) == READY && unused) area_free(&areas[i]);
-    }
-    memset(seen, 0, sizeof seen);
+    cur = found;
+    static double last_try;
+    if (cur || strlen(name) != 6 || F.time < last_try + .5 || atomic_load(&planting)) return;
+    last_try = F.time;
+    strcpy(wanted, name);
+    atomic_store(&planting, 1);
+    run_in_background(find_and_plant, NULL);
 }
 
 // ======================================== drawing the grass
@@ -2020,7 +1930,6 @@ static void VKAPI_CALL h_vkCmdDrawIndexed(VkCommandBuffer cb, uint32_t index_cou
                 F.have_vp = true;
             }
         }
-        mark_seen(index_count);
     }
     if (C.grass && cur) draw_grass_on_mesh(cb, ground, index_count);
 }
@@ -2139,8 +2048,8 @@ MHGU_ENGINE_MODULE_EXPORT bool mhgu_engine_module_entry(const MhguHost *host, Mh
     }
     HOOKS(X)
 #undef X
-    uint32_t test = 0;  // (some sandboxes forbid it; nothing works without)
-    if (!read_memory(&nareas, &test, sizeof test)) {
+    uint32_t test = 0, copy = 0;  // (some sandboxes forbid it; nothing works without)
+    if (!read_memory(&copy, &test, sizeof test)) {
         LOG("the system does not let the module read the game's memory: not loaded\n");
         undo_imports();
         return false;
@@ -2154,7 +2063,6 @@ MHGU_ENGINE_MODULE_EXPORT bool mhgu_engine_module_entry(const MhguHost *host, Mh
     read_ini();
     keys_start();
     menu_start();
-    areas_init();
     out->name = "Visuals (grass, filters)";
     LOG("loaded\n");
     return true;

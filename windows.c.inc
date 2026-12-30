@@ -27,6 +27,10 @@ static void run_in_background(void (*function)(void *), void *argument) {
     if (thread) CloseHandle(thread);
 }
 
+static void step_back(void) {  // this thread only gets the time that others leave
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+}
+
 static SRWLOCK map_lock = SRWLOCK_INIT;
 static void lock_maps(void) {
     AcquireSRWLockExclusive(&map_lock);
@@ -61,16 +65,6 @@ static uint64_t file_time(const char *path) {
 }
 static bool replace_file(const char *new_path, const char *path) {
     return MoveFileExA(new_path, path, MOVEFILE_REPLACE_EXISTING);
-}
-static void list_files(const char *folder, void (*found)(const char *file_name)) {
-    char pattern[PATH_SIZE + 64];
-    snprintf(pattern, sizeof pattern, "%s/*", folder);
-    WIN32_FIND_DATAA file;
-    HANDLE search = FindFirstFileA(pattern, &file);
-    if (search == INVALID_HANDLE_VALUE) return;
-    do found(file.cFileName);
-    while (FindNextFileA(search, &file));
-    FindClose(search);
 }
 
 static void keys_start(void) {}

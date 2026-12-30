@@ -10,7 +10,6 @@ ${CC:-clang} -O2 -s -Wall -Wextra -std=gnu11 -fPIC -fvisibility=hidden -shared -
 if [ -n "$1" ]; then
     mkdir -p "$1/visuals"
     cp visuals.so "$1/visuals/"
-    [ -d grass ] && cp -r grass "$1/visuals/"
     [ -f "$1/visuals/visuals.ini" ] || cp visuals.ini "$1/visuals/"
     echo "installed; it loads only when $1/enabled.txt has the line: visuals"
 fi

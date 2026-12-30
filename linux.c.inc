@@ -1,6 +1,5 @@
 // linux.c.inc: everything the module asks of Linux itself (x86-64, glibc). Included by visuals.c, which says what each
 // function does; windows.c.inc has the same functions for Windows.
-#include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <fcntl.h>
@@ -8,7 +7,9 @@
 #include <pthread.h>
 #include <strings.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
@@ -39,6 +40,10 @@ static void run_in_background(void (*function)(void *), void *argument) {
     pthread_t thread;
     if (pthread_create(&thread, NULL, thread_main, start)) free(start);
     else pthread_detach(thread);
+}
+
+static void step_back(void) {  // this thread only gets the time that others leave
+    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 15);
 }
 
 static pthread_mutex_t map_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -72,12 +77,6 @@ static uint64_t file_time(const char *path) {
 }
 static bool replace_file(const char *new_path, const char *path) {
     return !rename(new_path, path);
-}
-static void list_files(const char *folder, void (*found)(const char *file_name)) {
-    DIR *search = opendir(folder);
-    if (!search) return;
-    for (struct dirent *file; (file = readdir(search));) found(file->d_name);
-    closedir(search);
 }
 
 static const bool *(*sdl_keyboard_state)(int *count);  // the port's SDL3; NULL: not found, so no filter key

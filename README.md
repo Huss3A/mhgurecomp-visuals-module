@@ -8,13 +8,14 @@ maintained here, not by the port's maintainers: please report problems with it h
 ![Grass, and grass with cel shading](docs/grass-and-cel.jpg)
 
 ## Install
-1. Download `visuals-module-<version>.zip` from the Releases page. It has the module and the grass (about 460 MB unpacked).
+1. Download `visuals-module-<version>.zip` from the Releases page. It has the module for Windows and Linux.
 2. Close the game and copy the `engine_modules` folder from the zip into the folder where `mhgurecomp.exe` is.
 3. Add a line `visuals` to `engine_modules\enabled.txt` (create the file if it doesn't exist).
+   Windows hides file endings: make sure it is not called `enabled.txt.txt` (Explorer: View > File name extensions).
 4. Start the game. `log.txt` should say `[engine modules] visuals: loaded`.
 
-**Linux (test build):** it has its own download, with `visuals.so` instead of `visuals.dll`; the steps are the same. It has not
-been played with yet: reports are welcome, please with your `log.txt`.
+**Linux (experimental):** the same zip and steps; the port loads `visuals.so` instead of `visuals.dll`. It has not been played with
+yet: reports are welcome, please with your `log.txt`.
 
 To uninstall, remove the line from `enabled.txt` and delete `engine_modules\visuals`.
 
@@ -37,8 +38,8 @@ Measured on a Radeon RX 9070 XT at 3440x1440: grass costs about 5 to 8 percent o
 that is too much, lower "Blades in a tuft", "Density" or "Distance".
 
 ## Known limits
-- Made and tested with MHGURecomp 0.24.1. It depends on the port's internals, so a new release of the port may break it.
-- Grass grows only where a hunting map's ground is green. With mods that change a map, it can be missing or out of place.
+- Made and tested with MHGURecomp 0.24.1; 1.0.0 also ran for a player on 0.24.2. It depends on the port's internals, so a new release of the port may break it.
+- Grass grows only where a hunting map's ground is green.
 - No filters with MSAA.
 - **Not tested:** online play. Reports are welcome.
 
@@ -53,25 +54,26 @@ On Linux, with clang and the Vulkan headers:
     ./build.sh                                    # makes visuals.so
     ./build.sh ~/MHGURecomp/engine_modules        # builds and installs
 
-The grass files are not in this repository: take the `grass` folder from a release zip and put it into
-`engine_modules\visuals`. Without it the filters still work.
-
 ## How it works
 No file of the port is changed. The module redirects the program's Vulkan calls (its imports; on Linux its GOT) to its own functions, and replaces
 `vk_glsl_to_spirv` to learn which GLSL a shader came from.
 
-1. **Grass:** right after a ground mesh is drawn, its tufts are drawn with a copy of that pipeline: the ground's own shaders
+1. **Planting:** when a map area is loaded, a background thread reads its ground, materials and textures from the game's memory and
+   plants tufts where the ground is green and no path lies on it (well under a second). So the grass should also fit maps
+   and textures that mods have changed (not tested yet).
+2. **Grass:** right after a ground mesh is drawn, its tufts are drawn with a copy of that pipeline: the ground's own shaders
    plus blades, so light, shadow, fog and colour are the map's. Blades get simpler with distance.
-2. **Screen stage:** between the 3D scene and the game's own effects, so the HUD is untouched. The scene's picture is copied,
+3. **Screen stage:** between the 3D scene and the game's own effects, so the HUD is untouched. The scene's picture is copied,
    then one full-screen shader writes the result.
-3. **Only hunters and monsters:** copies of the game's pipelines write a mark into the picture's fourth channel. The screen
+4. **Only hunters and monsters:** copies of the game's pipelines write a mark into the picture's fourth channel. The screen
    stage reads it and puts back what the game expects.
-4. **Menu:** drawn after the plugins' sections with the port's own ImGui, found by name in the exe's symbol table. If that
+5. **Menu:** drawn after the plugins' sections with the port's own ImGui, found by name in the exe's symbol table. If that
    fails, the log says so and `visuals.ini` still works.
 
 | File | What |
 |---|---|
 | `visuals.c` | the hooks, finding the map area, settings, drawing the grass |
+| `plant.c.inc`, `bc7.c.inc` | planting: reading the ground and its textures from the game's memory |
 | `post.c.inc`, `post.h` | the screen stage and its shaders |
 | `menu.c.inc` | the section in the Forge menu |
 | `windows.c.inc`, `linux.c.inc` | what differs between the two: hooks, files, threads, keys |
@@ -82,5 +84,4 @@ A new setting needs one line each in `keys` (`visuals.c`), `menu_items` (`menu.c
 ## License
 Copyright (c) 2026 Huss3A. [CC BY-NC 4.0](LICENSE): use, change and share it, give credit to Huss3A, don't sell it.
 `engine_module_api.h` comes from MHGURecomp and keeps its MIT licence ([LICENSE-MHGURecomp-MIT.txt](LICENSE-MHGURecomp-MIT.txt)).
-The grass files in the release are worked out from the game's own maps; the game and its data belong to Capcom, and the
-licence above does not cover them. Not affiliated with Capcom or the MHGURecomp maintainers.
+No game data is included. Not affiliated with Capcom or the MHGURecomp maintainers.
