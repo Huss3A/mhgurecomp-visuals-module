@@ -86,6 +86,11 @@ static void *vulkan_function(const char *name) {
     return vulkan ? (void *)GetProcAddress(vulkan, name) : NULL;
 }
 
+static void *sdl_function(const char *name) {
+    HMODULE sdl = GetModuleHandleA("SDL3.dll");
+    return sdl ? (void *)GetProcAddress(sdl, name) : NULL;
+}
+
 // The names in the exe's symbol table. It is only in the file, not in memory.
 static struct {
     const uint8_t *file;     // the exe, mapped into memory

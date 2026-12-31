@@ -56,8 +56,9 @@ enum { NOT_STARTED, IN_PROGRESS, READY, FAILED };
 //   file_time(path)                   when it was last written (any unit), 0 = no such file
 //   replace_file(new_path, path)      renames; a file that has the name already is replaced
 //   keys_start(), key_is_down(key)    is it held down in the game's window? KEY_F1 to KEY_F12 work on both
-//   port_export(name), vulkan_function(name)
-//                                     the address of something the port exports, of a Vulkan function; NULL = none
+//   port_export(name), vulkan_function(name), sdl_function(name)
+//                                     the address of something the port exports, of a Vulkan function, of one of SDL's
+//                                     (if SDL is a library of its own); NULL = none
 //   symbols_open(), symbol_address(name), symbols_close()
 //                                     the same for what the port does not export: by its name in the exe's symbol table
 //   hook_import(name, replacement, &original), undo_imports()
@@ -174,41 +175,43 @@ static const Settings defaults = {
 };
 static Settings C;  // the settings in use
 
-// The names in visuals.ini.
+// The names in visuals.ini, and which part of a look a setting belongs to (see "looks").
 enum { INT_SETTING, FLOAT_SETTING };
+enum { PICTURE, GRASS, PLAYERS_OWN };
 static const struct {
     const char *name;
     void *p;  // where the value goes
     int type;
+    int part;
 } keys[] = {
-    {"Grass", &C.grass, INT_SETTING},
-    {"GrassBlades", &C.blades, INT_SETTING},
-    {"GrassHeight", &C.height, FLOAT_SETTING},
-    {"GrassWidth", &C.width, FLOAT_SETTING},
-    {"GrassDensity", &C.density, FLOAT_SETTING},
-    {"GrassDistance", &C.distance, FLOAT_SETTING},
-    {"GrassDetail", &C.detail, FLOAT_SETTING},
-    {"Wind", &C.wind, FLOAT_SETTING},
-    {"WindDirection", &C.wind_direction, FLOAT_SETTING},
-    {"GrassRoot", &C.root_brightness, FLOAT_SETTING},
-    {"GrassTip", &C.tip_brightness, FLOAT_SETTING},
-    {"GrassRed", &C.tint[0], FLOAT_SETTING},
-    {"GrassGreen", &C.tint[1], FLOAT_SETTING},
-    {"GrassBlue", &C.tint[2], FLOAT_SETTING},
-    {"Filter", &C.filter, INT_SETTING},
-    {"Outline", &C.outline, FLOAT_SETTING},
-    {"OutlineScales", &C.outline_scales, INT_SETTING},
-    {"CelTarget", &C.cel_target, INT_SETTING},
-    {"Bands", &C.bands, FLOAT_SETTING},
-    {"TextureDetail", &C.texture_detail, FLOAT_SETTING},
-    {"FarDetail", &C.far_detail, FLOAT_SETTING},
-    {"Saturation", &C.saturation, FLOAT_SETTING},
-    {"Contrast", &C.contrast, FLOAT_SETTING},
-    {"Warmth", &C.warmth, FLOAT_SETTING},
-    {"Vignette", &C.vignette, FLOAT_SETTING},
-    {"Sharpen", &C.sharpen, FLOAT_SETTING},
-    {"Debug", &C.debug, INT_SETTING},
-    {"FilterKey", &C.filter_key, INT_SETTING},
+    {"Grass", &C.grass, INT_SETTING, GRASS},
+    {"GrassBlades", &C.blades, INT_SETTING, GRASS},
+    {"GrassHeight", &C.height, FLOAT_SETTING, GRASS},
+    {"GrassWidth", &C.width, FLOAT_SETTING, GRASS},
+    {"GrassDensity", &C.density, FLOAT_SETTING, GRASS},
+    {"GrassDistance", &C.distance, FLOAT_SETTING, GRASS},
+    {"GrassDetail", &C.detail, FLOAT_SETTING, GRASS},
+    {"Wind", &C.wind, FLOAT_SETTING, GRASS},
+    {"WindDirection", &C.wind_direction, FLOAT_SETTING, GRASS},
+    {"GrassRoot", &C.root_brightness, FLOAT_SETTING, GRASS},
+    {"GrassTip", &C.tip_brightness, FLOAT_SETTING, GRASS},
+    {"GrassRed", &C.tint[0], FLOAT_SETTING, GRASS},
+    {"GrassGreen", &C.tint[1], FLOAT_SETTING, GRASS},
+    {"GrassBlue", &C.tint[2], FLOAT_SETTING, GRASS},
+    {"Filter", &C.filter, INT_SETTING, PICTURE},
+    {"Outline", &C.outline, FLOAT_SETTING, PICTURE},
+    {"OutlineScales", &C.outline_scales, INT_SETTING, PICTURE},
+    {"CelTarget", &C.cel_target, INT_SETTING, PICTURE},
+    {"Bands", &C.bands, FLOAT_SETTING, PICTURE},
+    {"TextureDetail", &C.texture_detail, FLOAT_SETTING, PICTURE},
+    {"FarDetail", &C.far_detail, FLOAT_SETTING, PICTURE},
+    {"Saturation", &C.saturation, FLOAT_SETTING, PICTURE},
+    {"Contrast", &C.contrast, FLOAT_SETTING, PICTURE},
+    {"Warmth", &C.warmth, FLOAT_SETTING, PICTURE},
+    {"Vignette", &C.vignette, FLOAT_SETTING, PICTURE},
+    {"Sharpen", &C.sharpen, FLOAT_SETTING, PICTURE},
+    {"Debug", &C.debug, INT_SETTING, PLAYERS_OWN},
+    {"FilterKey", &C.filter_key, INT_SETTING, PLAYERS_OWN},
 };
 
 #define KEY_COUNT (sizeof keys / sizeof *keys)
@@ -263,11 +266,105 @@ static void keep_in_range(void) {
     if (C.cel_target < CEL_EVERYTHING || C.cel_target > CEL_CHARACTERS) C.cel_target = defaults.cel_target;
 }
 
+static float get_setting(size_t key) {
+    return keys[key].type == FLOAT_SETTING ? *(float *)keys[key].p : (float)*(int *)keys[key].p;
+}
+static void set_setting(size_t key, float value) {
+    if (keys[key].type == FLOAT_SETTING) *(float *)keys[key].p = value;
+    else *(int *)keys[key].p = (int)value;
+}
+static float default_of(size_t key) {
+    const char *p = (const char *)&defaults + ((const char *)keys[key].p - (const char *)&C);
+    return keys[key].type == FLOAT_SETTING ? *(const float *)p : (float)*(const int *)p;
+}
+
+// ---- looks: the settings as one line of text, to share
+//   [Visuals] Filter=1, Outline=2.2, Saturation=1.15, Grass=1, GrassHeight=50
+// A look has a part for the picture, one for the grass, or both. What a part does not mention is at its default; a part
+// that is not there at all leaves the player's settings alone. The filter key, the places without grass and Debug are
+// the player's own: never in a look, and ignored if somebody writes them into one.
+#define LOOK_MARK "[Visuals]"
+#define LOOK_SIZE 2000
+
+static float in_menu_range(const void *setting, float value);  // (menu.c.inc)
+
+static const char *find_look(const char *text) {  // NULL: there is none
+    size_t length = strlen(LOOK_MARK);
+    for (; *text; text++) {
+        if (*text == '[' && !_strnicmp(text, LOOK_MARK, length)) return text + length;
+    }
+    return NULL;
+}
+
+static float two_decimals(float value) {
+    return roundf(value * 100) / 100;
+}
+static void write_look(char out[LOOK_SIZE], bool with_grass) {
+    size_t length = (size_t)snprintf(out, LOOK_SIZE, LOOK_MARK);
+    for (int part = PICTURE; part <= (with_grass ? GRASS : PICTURE); part++) {
+        const char *first = part == GRASS ? "Grass" : "Filter";  // always there: it says that the look has this part
+        size_t first_key = key_by_name(first);
+        length += (size_t)snprintf(out + length, LOOK_SIZE - length, "%s %s=%g", part == GRASS ? "," : "", first,
+                                   get_setting(first_key));
+        for (size_t key = 0; key < KEY_COUNT; key++) {
+            float value = two_decimals(get_setting(key));
+            if (keys[key].part != part || key == first_key || value == two_decimals(default_of(key))) continue;
+            length += (size_t)snprintf(out + length, LOOK_SIZE - length, ", %s=%g", keys[key].name, value);
+        }
+    }
+}
+
+// Applies the first look in a text. How many settings it had; 0: there is no look in it, nothing changed.
+// unknown: how many this version does not have.
+static int apply_look(const char *text, int *unknown) {
+    const char *start = find_look(text);
+    char look[LOOK_SIZE];
+    snprintf(look, sizeof look, "%s", start ? start : text);  // (somebody may have copied it without the mark)
+
+    bool given[KEY_COUNT] = {0}, part_given[PLAYERS_OWN + 1] = {0};
+    float values[KEY_COUNT];
+    int count = 0;
+    *unknown = 0;
+    for (const char *p = look;;) {
+        char name[32];
+        float value;
+        int length = 0;
+        p += strspn(p, " \t\r\n,;`");  // (a chat may have wrapped the line)
+        if (sscanf(p, "%31[A-Za-z0-9] = %f%n", name, &value, &length) != 2) break;
+        p += length;
+        size_t key = key_by_name(name);
+        if (key == KEY_COUNT) ++*unknown;
+        if (key == KEY_COUNT || keys[key].part == PLAYERS_OWN || !isfinite(value)) continue;
+        count += !given[key];
+        given[key] = true;
+        part_given[keys[key].part] = true;
+        values[key] = in_menu_range(keys[key].p, value);
+    }
+    for (size_t key = 0; count && key < KEY_COUNT; key++) {
+        if (part_given[keys[key].part]) set_setting(key, given[key] ? values[key] : default_of(key));
+    }
+    keep_in_range();
+    return count;
+}
+
 #define IGNORED_KEY "NoGrass"  // (in visuals.ini: one line for each place)
 static char ini_path[PATH_SIZE + 32];
 static uint64_t ini_time;  // when the version last read or written here was saved
 
-// Reads visuals.ini if it was changed since the last time.
+// The menu (on the game's thread) and the filter key change the settings directly and then call this.
+static _Atomic bool unsaved;
+static _Atomic uint64_t last_change;  // milliseconds
+static void settings_changed(void) {
+    atomic_store(&last_change, milliseconds_now());
+    atomic_store(&unsaved, true);
+}
+
+static bool is_look_line(const char *line) {
+    return line[0] != ';' && line[0] != '#' && find_look(line);
+}
+
+// Reads visuals.ini if it was changed since the last time. A look in it is applied last; it is gone when the file is
+// written the next time, with its settings in their places.
 static void read_ini(void) {
     uint64_t time = file_time(ini_path);
     if (!time || time == ini_time) return;
@@ -277,8 +374,12 @@ static void read_ini(void) {
 
     C = defaults;
     ignored_count = 0;
-    char line[256];
+    char line[LOOK_SIZE], look[LOOK_SIZE] = "";
     while (fgets(line, sizeof line, file)) {
+        if (is_look_line(line)) {
+            strcpy(look, line);
+            continue;
+        }
         char name[64], place[PLACE_SIZE];
         float value;
         bool comment = line[0] == ';' || line[0] == '#';
@@ -289,11 +390,12 @@ static void read_ini(void) {
         if (comment || sscanf(line, " %63[A-Za-z] = %f", name, &value) != 2) continue;
         size_t key = key_by_name(name);
         if (key == KEY_COUNT) continue;
-        if (keys[key].type == FLOAT_SETTING) *(float *)keys[key].p = value;
-        else *(int *)keys[key].p = (int)value;
+        set_setting(key, value);
     }
     fclose(file);
     keep_in_range();
+    int unknown;
+    if (look[0] && apply_look(look, &unknown)) settings_changed();
     LOG("settings read: grass %d, filter %d, places without grass %d\n", C.grass, C.filter, ignored_count);
 }
 
@@ -319,8 +421,9 @@ static void write_ini(void) {
     bool written[KEY_COUNT] = {0};
     bool ignored_written = false;
     FILE *old_file = fopen(ini_path, "r");
-    char line[512];
+    char line[LOOK_SIZE];
     while (old_file && fgets(line, sizeof line, old_file)) {
+        if (is_look_line(line)) continue;
         char name[64];
         bool is_setting = sscanf(line, " %63[A-Za-z]", name) == 1 && strchr(line, '=');
         size_t key = is_setting ? key_by_name(name) : KEY_COUNT;
@@ -347,14 +450,6 @@ static void write_ini(void) {
         return;
     }
     ini_time = file_time(ini_path);  // (what was just written need not be read again)
-}
-
-// The menu (on the game's thread) and the filter key change the settings directly and then call this.
-static _Atomic bool unsaved;
-static _Atomic uint64_t last_change;  // milliseconds
-static void settings_changed(void) {
-    atomic_store(&last_change, milliseconds_now());
-    atomic_store(&unsaved, true);
 }
 
 // Called a few times a second. Saves changes once they have been left alone for half a second (a slider being dragged
@@ -1507,6 +1602,13 @@ typedef struct {  // the grass on one mesh of the ground
     uint32_t offset;     // where its tufts start in the area's data
     uint32_t last_pass;  // F.pass when it was last drawn: once a pass is enough
     uint32_t reported;   // (Debug = 1) the log already says why it is not drawn
+    // Its grass is drawn in all of a frame's passes or in none (is_shown).
+    uint64_t noted;      // the frame the next two are about
+    bool in_picture;     // it was drawn into a picture
+    bool waiting;        // a grass pipeline was not ready
+    bool shown;          // all of them are
+    bool was_late;       // it had to wait for one ..
+    double shown_since;  // .. until then (F.time)
 } GrassMesh;
 
 typedef struct {
@@ -1524,6 +1626,7 @@ typedef struct {
 #define AREA_COUNT 32  // more than a map has
 static Area areas[AREA_COUNT];
 static Area *cur;  // the area on screen, if its grass is ready
+static double cur_since;  // F.time when it was
 
 #include "plant.c.inc"
 
@@ -1614,14 +1717,15 @@ static bool is_done(Area *area) {  // (planted, or failed: then it has no meshes
     return atomic_load(&area->state) >= READY;
 }
 
-static char wanted[PLACE_SIZE];  // the place whose ground is to be planted
-static _Atomic int planting;     // the background thread is at work
-// In the background: finds the wanted area's ground in the game's memory and plants it, unless that was done before.
-static void find_and_plant(void *unused) {
-    (void)unused;
-    step_back();
+static char wanted[2][PLACE_SIZE];  // the places whose ground is to be planted, the more urgent one first
+static bool no_hurry;               // nobody waits for them
+static _Atomic int planting;        // the background thread is at work
+static atomic_bool still_loading;   // the ground of wanted[1] was not there yet
+// Finds a place's ground in the game's memory and plants it, unless that was done before.
+static void find_and_plant(const char *place) {
     char name[sizeof areas->name];
-    uint32_t model = find_area_model(wanted, name);
+    uint32_t model = find_area_model(place, name);
+    atomic_store(&still_loading, !model);
     Area *area = NULL;
     for (int i = 0; model && i < AREA_COUNT; i++) {
         if (is_done(&areas[i]) && !strcmp(areas[i].name, name)) {  // the game has loaded it once more
@@ -1638,6 +1742,7 @@ static void find_and_plant(void *unused) {
         atomic_store(&area->state, IN_PROGRESS);
         if (!plant_area(area)) {
             area_free(area);  // not all of it is loaded yet: again in a moment
+            atomic_store(&still_loading, true);
         } else {
             uint32_t tufts = 0;
             for (uint32_t i = 0; i < area->mesh_count; i++) tufts += area->meshes[i].tuft_count;
@@ -1651,6 +1756,13 @@ static void find_and_plant(void *unused) {
                 (unsigned)(milliseconds_now() - start));
         }
     }
+}
+static void plant_wanted(void *unused) {  // in the background
+    (void)unused;
+    if (no_hurry) step_back();
+    for (int i = 0; i < 2; i++) {
+        if (wanted[i][0]) find_and_plant(wanted[i]);
+    }
     atomic_store(&planting, 0);
 }
 
@@ -1659,42 +1771,84 @@ static char here[PLACE_SIZE];
 static bool nothing_grows_here;
 
 // The game says it in sGameControl: +0x4C the village (0xFF on a hunt), +0x48 the map, +0x49 the area.
-static void where_we_are(char place[PLACE_SIZE]) {
+// +0x4A is the area the hunter is on the way to: the game loads it, and makes it +0x49 when all of it is there, a few
+// frames before the picture comes back. 0xFF: nowhere.
+static void where_we_are(char place[PLACE_SIZE], char next[PLACE_SIZE]) {
     enum { VILLAGES = 8, ON_A_HUNT = 0xFF };
     uint32_t game_control = read_game_u32(MAIN_BASE + 0x188CA48u);
     uint8_t now[5];  // from +0x48 on
-    place[0] = 0;
+    place[0] = next[0] = 0;
     if (!game_control || !read_game(game_control + 0x48, now, sizeof now)) return;
     if (now[4] < VILLAGES) snprintf(place, PLACE_SIZE, "v%02u", now[4]);
-    else if (now[4] == ON_A_HUNT && now[0] < 100 && now[1] < 100) snprintf(place, PLACE_SIZE, "m%02ua%02u", now[0], now[1]);
+    if (now[4] != ON_A_HUNT || now[0] >= 100) return;
+    if (now[1] < 100) snprintf(place, PLACE_SIZE, "m%02ua%02u", now[0], now[1]);
+    if (now[2] < 100 && now[2] != now[1]) snprintf(next, PLACE_SIZE, "m%02ua%02u", now[0], now[2]);
 }
 
-// Looked at a few times a second.
-static void area_pick(void) {
-    char place[PLACE_SIZE];
-    where_we_are(place);
-
-    Area *found = NULL;
-    for (int i = 0; i < AREA_COUNT; i++) {
+// The planted area of a place whose ground is loaded. NULL: there is none (yet).
+static Area *area_of(const char *place) {
+    for (int i = 0; place[0] && i < AREA_COUNT; i++) {
         Area *area = &areas[i];
-        if (!is_done(area)) continue;
-        if (place[0] && !strncmp(area->name, place, strlen(place)) && is_loaded(atomic_load(&area->model), area->name)) {
-            found = area;
-            area->used = F.frame;
-        } else if (F.frame > area->used + FRAMES_UNUSED && !atomic_load(&planting)) {  // left a few minutes ago
-            area_free(area);
-        }
+        if (!is_done(area) || strncmp(area->name, place, strlen(place))) continue;
+        if (is_loaded(atomic_load(&area->model), area->name)) return area;
+    }
+    return NULL;
+}
+
+// F.time when the hunter came to the place on screen. Where a hunt starts and in villages the game says the place before
+// it loads it: then, when its ground was there.
+static double arrived;
+
+// Every frame: which area is on screen, and is there one to plant?
+// The next area is planted while the hunter is still on the way, so that its grass is there when the picture comes back.
+static void area_pick(void) {
+    static const double LOADING = 20;  // so long after a change its ground is looked for often, then only now and then
+    char place[PLACE_SIZE], next[PLACE_SIZE];
+    where_we_are(place, next);
+
+    static char heading[PLACE_SIZE];  // the last "next"
+    static double left, came;         // F.time when the hunter set out for it; when "place" changed
+    static bool told;                 // the log has this visit
+    if (strcmp(here, place)) {
+        strcpy(here, place);
+        arrived = came = F.time;
+        atomic_store(&still_loading, false);
+        told = false;
+    }
+    if (strcmp(heading, next)) {
+        strcpy(heading, next);
+        left = F.time;
+    }
+
+    Area *found = area_of(place), *ahead = area_of(next);
+    if (found) found->used = F.frame;
+    if (ahead) ahead->used = F.frame;
+    for (int i = 0; i < AREA_COUNT; i++) {  // what was left some minutes ago
+        if (is_done(&areas[i]) && F.frame > areas[i].used + FRAMES_UNUSED && !atomic_load(&planting)) area_free(&areas[i]);
     }
     bool ignore = ignored_index(place) >= 0;
+    Area *before = cur;
     cur = ignore ? NULL : found;
-    if (strcmp(here, place)) strcpy(here, place);
+    if (cur != before) cur_since = F.time;
     nothing_grows_here = found && !found->mesh_count;
+    if (cur && cur->mesh_count && !told) {
+        told = true;
+        LOG("area %s: grass ready %u ms after arriving\n", cur->name, (unsigned)((F.time - arrived) * 1000));
+    }
+
+    bool on_the_way = next[0] && !ahead && ignored_index(next) < 0 && F.time < left + LOADING;
+    bool missing = place[0] && !found && !ignore;
+    bool just_arrived = F.time < came + LOADING;
+    if (missing && atomic_load(&still_loading)) arrived = F.time;
     static double last_try;
-    if (found || ignore || !place[0] || F.time < last_try + .5 || atomic_load(&planting)) return;
+    double pause = on_the_way || just_arrived ? .03 : .5;
+    if ((!on_the_way && !missing) || F.time < last_try + pause || atomic_load(&planting)) return;
     last_try = F.time;
-    strcpy(wanted, place);
+    strcpy(wanted[0], on_the_way ? next : "");
+    strcpy(wanted[1], missing ? place : "");
+    no_hurry = !on_the_way && !just_arrived;
     atomic_store(&planting, 1);
-    run_in_background(find_and_plant, NULL);
+    run_in_background(plant_wanted, NULL);
 }
 
 // ======================================== drawing the grass
@@ -1823,7 +1977,16 @@ static void find_bodies(void) {
 }
 
 // ---- one ground mesh's grass
-static void set_grass_constants(const float *eye, float detail) {
+// Grass that was not ready when the hunter arrived grows out of the ground instead of popping up. 0 to 1: its height.
+static float grown(const GrassMesh *mesh) {
+    const double DARK = .25, GROWING = .8;  // seconds: the picture is still dark after arriving; from nothing to full height
+    double since = mesh->was_late ? fmax(cur_since, mesh->shown_since) : cur_since;
+    if (since <= arrived + DARK) return 1;
+    float t = (float)fmin((F.time - since) / GROWING, 1);
+    return t * t * (3 - 2 * t);
+}
+
+static void set_grass_constants(const float *eye, float detail, float height) {
     float wind_angle = C.wind_direction * 0.0174533f;  // degrees to radians
     memcpy(PC.cam, eye, 3 * sizeof(float));
     PC.cam[3] = (float)fmod(F.time, 10000.0);
@@ -1831,7 +1994,7 @@ static void set_grass_constants(const float *eye, float detail) {
     PC.wind[1] = sinf(wind_angle);
     PC.wind[2] = C.wind;
     PC.wind[3] = packed_tint();
-    PC.blade[0] = C.height;
+    PC.blade[0] = C.height * height;
     PC.blade[1] = C.width;
     PC.blade[2] = C.distance;
     PC.blade[3] = (float)C.blades;
@@ -1883,15 +2046,37 @@ static bool same_vertices(const PipeInfo *ground, const GrassMesh *mesh) {
     return false;
 }
 
-// Draws a mesh's grass, right after the port has drawn the mesh with the pipeline "ground". false: not (yet) possible.
-static bool draw_grass(VkCommandBuffer cb, PipeInfo *ground, const GrassMesh *mesh) {
+// Is the grass pipeline of a ground pipeline ready? If nobody has asked before, it is made now, in the background.
+static bool can_draw_grass(PipeInfo *ground) {
     int state = atomic_load(&ground->state);
     if (state == NOT_STARTED) {
         atomic_store(&ground->state, IN_PROGRESS);
         run_in_background(build_grass, ground);
-        return false;
     }
-    if (state != READY || !same_vertices(ground, mesh)) return false;
+    return state == READY;
+}
+
+// May the mesh's grass be drawn in this frame? The game draws a frame's depth first and then only what is not behind it:
+// grass that is in the depth picture but not yet in the scene hides the ground and leaves it black. So it waits until a
+// whole frame's pipelines are ready.
+static bool is_shown(GrassMesh *mesh) {
+    if (mesh->noted != F.frame) {  // its first draw in this frame: what did the last one say?
+        if (mesh->waiting) {
+            mesh->shown = false;
+            mesh->was_late = true;
+        } else if (mesh->in_picture && !mesh->shown) {
+            mesh->shown = true;
+            mesh->shown_since = F.time;
+        }
+        mesh->noted = F.frame;
+        mesh->waiting = false;
+        mesh->in_picture = false;
+    }
+    return mesh->shown;
+}
+
+// Draws a mesh's grass, right after the port has drawn the mesh with the pipeline "ground". false: not possible.
+static bool draw_grass(VkCommandBuffer cb, PipeInfo *ground, const GrassMesh *mesh) {
     const float *mapped_vp = draw_vp();
     if (!mapped_vp) return false;
     float vp[16];  // (a copy: it is read again for every cell)
@@ -1902,7 +2087,7 @@ static bool draw_grass(VkCommandBuffer cb, PipeInfo *ground, const GrassMesh *me
 
     // What matters is how many pixels a blade covers: with fewer lines the simpler blades start nearer.
     float detail = C.detail * fminf(fmaxf((float)F.target->height / 1440, .5f), 1.5f);
-    set_grass_constants(eye, detail);
+    set_grass_constants(eye, detail, grown(mesh));
 
     const VkPipelineBindPoint graphics = VK_PIPELINE_BIND_POINT_GRAPHICS;
     const VkShaderStageFlags both_shaders = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -2028,7 +2213,10 @@ static void draw_grass_on_mesh(VkCommandBuffer cb, PipeInfo *ground, uint32_t in
         GrassMesh *mesh = &cur->meshes[i];
         if (mesh->index_count != index_count || mesh->last_pass == F.pass) continue;
         if (!same_vertices(ground, mesh) || !draw_at_origin()) continue;
-        if (draw_grass(cb, ground, mesh)) mesh->last_pass = F.pass;
+        bool shown = is_shown(mesh), ready = can_draw_grass(ground);
+        if (!ready) mesh->waiting = true;
+        if (ground->attachment_count) mesh->in_picture = true;
+        if (shown && ready && draw_grass(cb, ground, mesh)) mesh->last_pass = F.pass;
         return;
     }
 }
@@ -2126,7 +2314,7 @@ static void new_frame(void) {
         last_ini_look = F.time;
         sync_ini();
     }
-    if (F.frame % 20 == 0 && dev_ready()) area_pick();
+    if (dev_ready()) area_pick();
     if (C.debug && F.frame % 300 == 0) {
         LOG("frame %llu: %u tufts, camera %.0f %.0f %.0f\n", (unsigned long long)F.frame, F.tufts,
             F.cam[0], F.cam[1], F.cam[2]);

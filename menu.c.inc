@@ -69,7 +69,18 @@ static const MenuItem menu_items[] = {
 };
 #define MENU_ITEMS ((int)(sizeof menu_items / sizeof *menu_items))
 
-// ------------------------------------------------------------------ the port's ImGui
+// Keeps a setting from somebody else's look inside what the menu allows.
+static float in_menu_range(const void *setting, float value) {
+    for (int i = 0; i < MENU_ITEMS; i++) {
+        const MenuItem *item = &menu_items[i];
+        if (item->value != setting) continue;
+        if (item->kind == ITEM_SWITCH) return value != 0;
+        if (item->kind == ITEM_SLIDER || item->kind == ITEM_WHOLE) return fminf(fmaxf(value, item->low), item->high);
+    }
+    return fminf(fmaxf(value, -1000), 1000);  // (a choice: keep_in_range knows how many there are)
+}
+
+// ------------------------------------------------------------------ the port's ImGui, and the clipboard
 typedef struct { float x, y; } ImVec2;
 static struct {
     bool (*CollapsingHeader)(const char *label, int flags);
@@ -98,6 +109,19 @@ static const struct { void *function; const char *symbol; } imgui_symbols[] = {
     {&ImGui.PopID, "_ZN5ImGui5PopIDEv"},
 };
 #define IMGUI_SYMBOLS ((int)(sizeof imgui_symbols / sizeof *imgui_symbols))
+static struct {  // SDL's. (ImGui's own clipboard does not reach other programs on Linux.) NULL: no buttons for looks
+    char *(*get)(void);
+    bool (*set)(const char *text);
+    void (*free)(void *text);
+    void (*same_line)(float x, float gap);  // ImGui's
+} clipboard;
+static const struct { void *function; const char *symbol; } clipboard_symbols[] = {
+    {&clipboard.get, "SDL_GetClipboardText"},
+    {&clipboard.set, "SDL_SetClipboardText"},
+    {&clipboard.free, "SDL_free"},
+    {&clipboard.same_line, "_ZN5ImGui8SameLineEff"},
+};
+#define CLIPBOARD_SYMBOLS ((int)(sizeof clipboard_symbols / sizeof *clipboard_symbols))
 #define SLIDER_STAYS_IN_RANGE (1 << 9 | 1 << 10)  // ImGuiSliderFlags_AlwaysClamp: also for typed numbers (Ctrl + click)
 
 // ------------------------------------------------------------------ drawing
@@ -196,11 +220,57 @@ static bool menu_filter_key(void) {
     C.filter_key = choice ? KEY_F1 + choice - 1 : 0;
     return true;
 }
+// Copying and pasting a look (visuals.c, "looks").
+static bool menu_looks(void) {
+    static char message[160];
+    static Settings before;  // the settings before the last paste
+    static bool can_undo;
+    static const ImVec2 fit = {0, 0};
+    if (!clipboard.get) return false;
+    ImGui.SeparatorText("Share your look");
+    bool all = ImGui.Button("Copy my look", &fit);
+    ImGui.SetItemTooltip("Puts your settings on the clipboard as one line of text, for a chat or a friend");
+    clipboard.same_line(0, -1);
+    bool no_grass = ImGui.Button("Copy without the grass", &fit);
+    ImGui.SetItemTooltip("Only the filter and the colours. Who pastes it keeps their own grass");
+    clipboard.same_line(0, -1);
+    bool paste = ImGui.Button("Paste a look", &fit);
+    ImGui.SetItemTooltip("Copy somebody's line first. The filter key and the areas without grass stay as they are");
+    if (all || no_grass) {
+        char look[LOOK_SIZE];
+        write_look(look, all);
+        snprintf(message, sizeof message, "%s", clipboard.set(look) ? "Copied: paste it wherever you like"
+                                                                    : "The clipboard cannot be used");
+    }
+    if (paste) {
+        Settings now = C;
+        char *text = clipboard.get();
+        int unknown = 0, count = text ? apply_look(text, &unknown) : 0;
+        if (text) clipboard.free(text);
+        if (count) {
+            before = now;
+            can_undo = true;
+            snprintf(message, sizeof message, unknown ? "Applied. %d of its settings are not in this version" : "Applied",
+                     unknown);
+        } else {
+            snprintf(message, sizeof message, "There is no look on the clipboard. It starts with " LOOK_MARK);
+        }
+        paste = count > 0;
+    }
+    bool undo = can_undo && ImGui.Button("Undo the last paste", &fit);
+    if (undo) {
+        C = before;
+        can_undo = false;
+        snprintf(message, sizeof message, "Your own settings are back");
+    }
+    if (message[0]) ImGui.TextWrapped("%s", message);
+    return paste || undo;
+}
 static void menu_draw(void) {
     if (!ImGui.CollapsingHeader("Visuals (grass, filters)", 0)) return;
     ImGui.PushID("visuals module");  // (plugins may use the same labels)
     ImGui.TextWrapped("Changes show at once and are saved.");
-    bool changed = false;
+    bool changed = menu_looks();
     for (int i = 0; i < MENU_ITEMS; i++)
         if (menu_items[i].filters >> C.filter & 1) changed |= menu_item(&menu_items[i]);
     changed |= menu_filter_key();
@@ -230,6 +300,17 @@ static void menu_start(void) {
             if (!address) LOG("menu: this build of the port has no %s\n", imgui_symbols[i].symbol);
             found &= address != NULL;
             *(void **)imgui_symbols[i].function = address;
+        }
+        bool can_share = true;
+        for (int i = 0; i < CLIPBOARD_SYMBOLS; i++) {
+            void *address = sdl_function(clipboard_symbols[i].symbol);
+            if (!address) address = symbol_address(clipboard_symbols[i].symbol);  // (SDL can be a part of the port)
+            can_share &= address != NULL;
+            *(void **)clipboard_symbols[i].function = address;
+        }
+        if (!can_share) {
+            clipboard.get = NULL;
+            LOG("menu: no clipboard with this build of the port. A look can be pasted into visuals.ini\n");
         }
         symbols_close();
     }

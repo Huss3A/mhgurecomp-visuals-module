@@ -17,6 +17,7 @@
 enum { PATH_SIZE = 1200 };  // (the port's own limit for a module's folder is 1100)
 #define _strdup strdup
 #define _stricmp strcasecmp
+#define _strnicmp strncasecmp
 
 // ------------------------------------------------------------------ threads
 typedef pthread_t ThreadId;
@@ -127,6 +128,11 @@ static void *vulkan_function(const char *name) {
     static void *vulkan;
     if (!vulkan) vulkan = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_NOLOAD);
     return vulkan ? dlsym(vulkan, name) : NULL;
+}
+
+static void *sdl_function(const char *name) {
+    void *sdl = dlopen("libSDL3.so.0", RTLD_NOW | RTLD_NOLOAD);
+    return sdl ? dlsym(sdl, name) : NULL;
 }
 
 // The names in the program's symbol table. It is only in the file, not in memory. /proc/self/exe is the file that runs,

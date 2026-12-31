@@ -34,6 +34,25 @@ explanations, are in `engine_modules\visuals\visuals.ini`, which is read again w
   "Lines get thinner with distance" is off at first: outlines then have the same width at any distance.
 - Saturation, contrast, warmth, vignette and sharpness work with any filter or none.
 
+
+### Looks: share your settings as one line
+At the top of the menu, "Copy my look" puts your settings on the clipboard as one line of text, and "Paste a look" applies one
+that you have copied. "Undo the last paste" brings yours back. A line can also be put into `visuals.ini`; save the file and it
+is applied. Your filter key and your areas without grass are never part of a look.
+
+A look has a part for the picture (`Filter=..`), one for the grass (`Grass=..`), or both. A part it doesn't have stays as you
+have it. Some to try:
+
+| Look | Line to copy |
+|---|---|
+| Clear day | `[Visuals] Filter=0, Saturation=1.25, Contrast=1.08, Warmth=0.1, Sharpen=0.4` |
+| Comic heroes | `[Visuals] Filter=1, Outline=2.4, Saturation=1.2, Contrast=1.1` |
+| Cartoon world | `[Visuals] Filter=1, Outline=1.8, OutlineScales=1, CelTarget=0, TextureDetail=0.6, Saturation=1.3, Contrast=1.08` |
+| Golden evening | `[Visuals] Filter=0, Saturation=1.15, Contrast=1.05, Warmth=1, Vignette=0.25` |
+| Grim hunt | `[Visuals] Filter=0, Saturation=0.6, Contrast=1.1, Warmth=-0.3, Vignette=0.3, Sharpen=0.3` |
+| Tall meadow (grass only) | `[Visuals] Grass=1, GrassHeight=62, GrassWidth=4, Wind=1.6, GrassTip=1.25` |
+| Dry autumn (grass only) | `[Visuals] Grass=1, GrassHeight=42, GrassRed=1.6, GrassGreen=1.05, GrassBlue=0.6` |
+
 ![Cel shading only on hunters and monsters](docs/characters.jpg)
 ![The settings in the Forge menu](docs/menu.jpg)
 
