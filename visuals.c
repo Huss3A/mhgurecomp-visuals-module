@@ -140,6 +140,7 @@ typedef struct {
     // filters
     int filter;                         // see filter_name
     float outline;                      // thickness, 0 = no lines
+    int outline_scales;                 // cel shading: 1 = the lines get thinner with distance, 0 = always as wide
     float bands;                        // cel shading: steps of light
     float texture_detail;               // cel shading: 1 = textures as they are, 0 = flattened
     int cel_target;                     // cel shading: what gets it, CEL_EVERYTHING to CEL_CHARACTERS
@@ -194,6 +195,7 @@ static const struct {
     {"GrassBlue", &C.tint[2], FLOAT_SETTING},
     {"Filter", &C.filter, INT_SETTING},
     {"Outline", &C.outline, FLOAT_SETTING},
+    {"OutlineScales", &C.outline_scales, INT_SETTING},
     {"CelTarget", &C.cel_target, INT_SETTING},
     {"Bands", &C.bands, FLOAT_SETTING},
     {"TextureDetail", &C.texture_detail, FLOAT_SETTING},
@@ -214,6 +216,36 @@ static size_t key_by_name(const char *name) {  // KEY_COUNT: no such setting
     return key;
 }
 
+// ---- places the player wants without grass
+// A place is a village like v01, or an area of a hunting map like m01a05 (area 5 of map 1, by day and by night).
+#define PLACE_SIZE 8
+#define MAX_IGNORED 256
+static char ignored[MAX_IGNORED][PLACE_SIZE];
+static int ignored_count;
+
+static int ignored_index(const char *place) {  // -1: it has its grass
+    for (int i = 0; i < ignored_count; i++) {
+        if (!strcmp(ignored[i], place)) return i;
+    }
+    return -1;
+}
+static void set_ignored(const char *place, bool ignore) {
+    int i = ignored_index(place);
+    if (ignore && i < 0 && ignored_count < MAX_IGNORED) {
+        snprintf(ignored[ignored_count++], PLACE_SIZE, "%s", place);
+    } else if (!ignore && i >= 0) {
+        memmove(ignored[i], ignored[i + 1], (size_t)(ignored_count - i - 1) * PLACE_SIZE);
+        ignored_count--;
+    }
+}
+static bool is_place(const char *text) {
+    unsigned map, area;
+    int end = 0;
+    if (sscanf(text, "v%2u%n", &map, &end) == 1 && end == 3 && !text[end]) return true;
+    end = 0;
+    return sscanf(text, "m%2ua%2u%n", &map, &area, &end) == 2 && end == 6 && !text[end];
+}
+
 static const char *const filter_name[] = {
     "off", "cel shading", "painting", "ink", "vivid", "film", "old photograph", "night",
 };
@@ -228,6 +260,7 @@ static void keep_in_range(void) {
     if (C.cel_target < CEL_EVERYTHING || C.cel_target > CEL_CHARACTERS) C.cel_target = defaults.cel_target;
 }
 
+#define IGNORED_KEY "NoGrass"  // (in visuals.ini: one line for each place)
 static char ini_path[PATH_SIZE + 32];
 static uint64_t ini_time;  // when the version last read or written here was saved
 
@@ -240,11 +273,16 @@ static void read_ini(void) {
     if (!file) return;
 
     C = defaults;
+    ignored_count = 0;
     char line[256];
     while (fgets(line, sizeof line, file)) {
-        char name[64];
+        char name[64], place[PLACE_SIZE];
         float value;
         bool comment = line[0] == ';' || line[0] == '#';
+        if (!comment && sscanf(line, " %63[A-Za-z] = %7[a-z0-9]", name, place) == 2 && !_stricmp(name, IGNORED_KEY)) {
+            if (is_place(place)) set_ignored(place, true);
+            continue;
+        }
         if (comment || sscanf(line, " %63[A-Za-z] = %f", name, &value) != 2) continue;
         size_t key = key_by_name(name);
         if (key == KEY_COUNT) continue;
@@ -253,12 +291,16 @@ static void read_ini(void) {
     }
     fclose(file);
     keep_in_range();
-    LOG("settings read: grass %d, filter %d\n", C.grass, C.filter);
+    LOG("settings read: grass %d, filter %d, places without grass %d\n", C.grass, C.filter, ignored_count);
 }
 
 static void write_setting(FILE *file, size_t key) {
     if (keys[key].type == FLOAT_SETTING) fprintf(file, "%s = %g\n", keys[key].name, *(float *)keys[key].p);
     else fprintf(file, "%s = %d\n", keys[key].name, *(int *)keys[key].p);
+}
+
+static void write_ignored(FILE *file) {
+    for (int i = 0; i < ignored_count; i++) fprintf(file, IGNORED_KEY " = %s\n", ignored[i]);
 }
 
 // Writes the settings into visuals.ini. Its other lines (the explanations) stay; a setting it does not have is added at
@@ -272,13 +314,17 @@ static void write_ini(void) {
         return;
     }
     bool written[KEY_COUNT] = {0};
+    bool ignored_written = false;
     FILE *old_file = fopen(ini_path, "r");
     char line[512];
     while (old_file && fgets(line, sizeof line, old_file)) {
         char name[64];
         bool is_setting = sscanf(line, " %63[A-Za-z]", name) == 1 && strchr(line, '=');
         size_t key = is_setting ? key_by_name(name) : KEY_COUNT;
-        if (key < KEY_COUNT) {
+        if (is_setting && !_stricmp(name, IGNORED_KEY)) {  // all of them where the first one was
+            if (!ignored_written) write_ignored(new_file);
+            ignored_written = true;
+        } else if (key < KEY_COUNT) {
             write_setting(new_file, key);
             written[key] = true;
         } else {
@@ -290,6 +336,7 @@ static void write_ini(void) {
     for (size_t key = 0; key < KEY_COUNT; key++) {
         if (!written[key]) write_setting(new_file, key);
     }
+    if (!ignored_written) write_ignored(new_file);
     bool complete = !ferror(new_file);
     if (fclose(new_file)) complete = false;
     if (!complete || !replace_file(new_path, ini_path)) {
@@ -477,6 +524,7 @@ static void *mget(Map *m, uint64_t key) {
 typedef struct {
     int stage;      // 0 vertex shader, 1 pixel shader
     bool ground;    // a vertex shader of meshes that stand still, like the ground
+    bool lit;       // the same for a mesh with a light map (see is_lit_shader)
     bool textured;  // a pixel shader that puts a texture on such a mesh
     char *text;
 } Src;
@@ -502,12 +550,33 @@ static uint64_t hash_words(const uint32_t *words, size_t count) {
     return hash;
 }
 
-// A vertex shader of ground-like meshes: the world matrix in cb3, view * projection in cb4, no bones.
-static bool is_ground_shader(const char *text) {
+// Of meshes that stand still: the world matrix in cb3, view * projection in cb4, no bones.
+static bool stands_still(const char *text) {
     const char *body = strstr(text, "void main()");
-    if (!body) return false;
-    bool inputs_fit = strstr(text, "in vec4 a0;") && strstr(text, "in vec4 a3;") && !strstr(text, "in vec4 a5;");
-    return inputs_fit && strstr(body, "cb4[3][3]") && strstr(body, "cb3[0][3]") && !strstr(body, "cbr(");
+    return body && strstr(body, "cb4[3][3]") && strstr(body, "cb3[0][3]") && !strstr(body, "cbr(");
+}
+// A vertex shader of ground-like meshes. (a5: a third texture place, in the largest format.)
+static bool is_ground_shader(const char *text) {
+    bool inputs_fit = strstr(text, "in vec4 a0;") && strstr(text, "in vec4 a3;") && !strstr(text, "in vec4 a6;");
+    return inputs_fit && stands_still(text);
+}
+// The middle of a village has its light and shadows painted in a light map. Its ground has no colour per vertex, but a
+// second texture place: a0 position, a1 normal, a2 both texture places. (A few other meshes have such a shader too;
+// is_lit_vertex tells them apart.)
+static bool is_lit_shader(const char *text) {
+    bool inputs_fit = strstr(text, "in vec4 a0;") && strstr(text, "in vec4 a2;") && !strstr(text, "in vec4 a3;") &&
+                      !strstr(text, "in vec4 a4;") && !strstr(text, "in vec4 a5;");
+    return inputs_fit && stands_still(text);
+}
+#define LIT_STRIDE 24
+static bool is_lit_vertex(const VkPipelineVertexInputStateCreateInfo *vertex) {
+    if (!vertex || !vertex->vertexBindingDescriptionCount) return false;
+    if (vertex->pVertexBindingDescriptions[0].stride != LIT_STRIDE) return false;
+    for (uint32_t i = 0; i < vertex->vertexAttributeDescriptionCount; i++) {
+        const VkVertexInputAttributeDescription *a = &vertex->pVertexAttributeDescriptions[i];
+        if (a->location == 2) return a->format == VK_FORMAT_R16G16B16A16_SFLOAT && a->offset == 16;
+    }
+    return false;
 }
 
 // Remembers a shader's text if the module may need it, else NULL.
@@ -515,11 +584,13 @@ static Src *src_note(const char *text, int stage) {
     uint64_t hash = hash_bytes(text, strlen(text)) ^ (uint64_t)stage;
     Src *src = mget(&src_by_text, hash);
     if (src) return src;
-    bool wanted = stage == 0 ? is_ground_shader(text) : strstr(text, "out vec4 c0;") != NULL;
+    bool ground = stage == 0 && is_ground_shader(text), lit = stage == 0 && is_lit_shader(text);
+    bool wanted = stage == 0 ? ground || lit : strstr(text, "out vec4 c0;") != NULL;
     if (!wanted) return NULL;
     src = calloc(1, sizeof *src);
     src->stage = stage;
-    src->ground = stage == 0;
+    src->ground = ground;
+    src->lit = lit;
     src->textured = stage == 1 && strstr(text, "in vec4 v6;");
     src->text = _strdup(text);
     mput(&src_by_text, hash, src);
@@ -601,12 +672,17 @@ typedef struct {
                            // that a hunter in smoke stays marked. 0: neither
 } Twins;
 
+static bool is_ground_like(const VkGraphicsPipelineCreateInfo *info, const Src *vertex_shader) {
+    if (!vertex_shader) return false;
+    return vertex_shader->ground || (vertex_shader->lit && is_lit_vertex(info->pVertexInputState));
+}
+
 // Two kinds of plants: what the game's own grass renderer draws (tall blades and weeds: triangle lists with 8 bytes a
 // vertex), and meshes without bones that have holes in their texture (bushes, leaves, vines).
 static bool is_plant(const VkGraphicsPipelineCreateInfo *info, const Src *vertex_shader, const Src *pixel_shader) {
     const VkPipelineVertexInputStateCreateInfo *vertex = info->pVertexInputState;
     if (!strstr(pixel_shader->text, "discard")) return false;
-    if (vertex_shader && vertex_shader->ground) {
+    if (is_ground_like(info, vertex_shader)) {
         return info->pDepthStencilState && info->pDepthStencilState->depthWriteEnable;
     }
     return info->pInputAssemblyState && info->pInputAssemblyState->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
@@ -614,7 +690,7 @@ static bool is_plant(const VkGraphicsPipelineCreateInfo *info, const Src *vertex
 }
 // Characters: solid meshes with bones, that is, all that are not made like the map's.
 static bool is_character(const VkGraphicsPipelineCreateInfo *info, const Src *vertex_shader) {
-    if (vertex_shader && vertex_shader->ground) return false;
+    if (is_ground_like(info, vertex_shader)) return false;
     return info->pDepthStencilState && info->pDepthStencilState->depthWriteEnable &&
            info->pInputAssemblyState && info->pInputAssemblyState->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
 }
@@ -678,7 +754,7 @@ static VkPipeline twin_or_itself(VkPipeline pipeline) {
 // Bytes per vertex if the pipeline draws ground-like meshes in a format the grass can use, else 0.
 static uint32_t ground_stride(const VkGraphicsPipelineCreateInfo *info, const Src *vertex_shader) {
     const VkPipelineVertexInputStateCreateInfo *vertex = info->pVertexInputState;
-    if (!vertex_shader || !vertex_shader->ground || !vertex) return 0;
+    if (!vertex || !is_ground_like(info, vertex_shader)) return 0;
     if (!vertex->vertexAttributeDescriptionCount || vertex->vertexAttributeDescriptionCount > MAX_ATTRIBUTES) return 0;
     if (info->pRasterizationState->rasterizerDiscardEnable) return 0;
     if (info->pInputAssemblyState->topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP) return 0;
@@ -1009,9 +1085,24 @@ static char *make_vs(const char *ground_text, bool depth_only) {
     return append(text, new_main);
 }
 
+// "call" is a "texture(t2, vec2(as_f(r8), as_f(r9)))" in "text": does it read the light map? The shader with a light map
+// has the place in it in v7[0] and v7[1]; r8 was last set from there then.
+static bool reads_light_map(const char *text, const char *call) {
+    char set[24];
+    int number;
+    if (sscanf(call, "texture(t%*d, vec2(as_f(r%d)", &number) != 1) return false;
+    int length = snprintf(set, sizeof set, "r%d = ", number);
+    for (const char *p = call; p > text; p--) {
+        if (strncmp(p, set, (size_t)length) || p[-1] != ' ') continue;
+        return !strncmp(p + length, "as_u(v7[0]", strlen("as_u(v7[0]"));
+    }
+    return false;
+}
+
 // Every "texture(t.., place)" becomes "textureLod(t.., place, 4.0)": the ground's texture at the blade's root, a few
-// levels down. That gives one colour per blade and no sparkle.
-static char *read_textures_blurred(char *text) {
+// levels down. That gives one colour per blade and no sparkle. The light map is read as it is: it is so small that its
+// shadows would be gone.
+static char *read_textures_blurred(char *text, bool lit) {
     char *result = malloc(strlen(text) * 2 + 64);
     char *write = result;
     const char *read = text;
@@ -1021,6 +1112,7 @@ static char *read_textures_blurred(char *text) {
         memcpy(write, read, before);
         write += before;
         write += sprintf(write, "textureLod(");
+        const char *level = lit && reads_light_map(text, found) ? ", 0.0)" : ", 4.0)";
         const char *p = found + strlen("texture(");
         int depth = 1;  // open brackets
         while (*p && depth) {
@@ -1029,7 +1121,7 @@ static char *read_textures_blurred(char *text) {
             if (depth) *write++ = *p;
             p++;
         }
-        write += sprintf(write, ", 4.0)");
+        write += sprintf(write, "%s", level);
         read = p;
     }
     strcpy(write, read);
@@ -1038,12 +1130,12 @@ static char *read_textures_blurred(char *text) {
 }
 
 // The grass pixel shader for one of the game's ground shaders.
-static char *make_fs(const char *ground_text) {
+static char *make_fs(const char *ground_text, bool lit) {
     char *text = _strdup(ground_text);
     if (!strstr(text, "in vec4 v6;")) return text;  // (no texture on it: the pass that gathers the shadows on screen)
     text = replace_all(text, "gl_FrontFacing", "true");
     text = replace_all(text, "void main() {", "void ground_main() {");
-    text = read_textures_blurred(text);
+    text = read_textures_blurred(text, lit);
     return append(text, GRASS_FS);
 }
 
@@ -1158,7 +1250,7 @@ static void build_grass(void *argument) {
     }
 
     char *vertex_text = make_vs(p->vertex_shader->text, !draws_picture);
-    char *pixel_text = draws_picture && p->pixel_shader ? make_fs(p->pixel_shader->text) : NULL;
+    char *pixel_text = draws_picture && p->pixel_shader ? make_fs(p->pixel_shader->text, p->vertex_shader->lit) : NULL;
     VkShaderModule vertex_module = p_compile(vertex_text, 0, "visuals grass vs");
     VkShaderModule pixel_module = pixel_text ? p_compile(pixel_text, 1, "visuals grass fs") : VK_NULL_HANDLE;
     if (C.debug && (!vertex_module || (pixel_text && !pixel_module))) {
@@ -1175,7 +1267,8 @@ static void build_grass(void *argument) {
         return;
     }
     bool ok = create_grass_pipeline(p, layout, vertex_module, pixel_module);
-    LOG("grass pipeline (%s, %u-byte vertices): %s\n", draws_picture ? "picture" : "depth", p->stride,
+    LOG("grass pipeline (%s, %u-byte vertices%s): %s\n", draws_picture ? "picture" : "depth", p->stride,
+        p->vertex_shader->lit ? " with a light map" : "",
         ok ? "ready" : "failed");
     atomic_store(&p->state, ok ? READY : FAILED);
 }
@@ -1403,6 +1496,8 @@ typedef struct {  // a square of ground: drawn or left out as a whole
 typedef struct {  // the grass on one mesh of the ground
     uint32_t index_count;  // of the ground mesh: this is how a draw is recognised
     uint32_t stride;       // bytes per tuft: a vertex of the ground mesh and GRASS_BYTES more
+    uint32_t uv;           // where the texture place is in the ground's vertex
+    bool lit;              // the ground mesh has a light map
     uint32_t cell_count;
     uint32_t tuft_count;
     Cell *cells;
@@ -1516,7 +1611,7 @@ static bool is_done(Area *area) {  // (planted, or failed: then it has no meshes
     return atomic_load(&area->state) >= READY;
 }
 
-static char wanted[8];           // like m01a00, without day or night
+static char wanted[PLACE_SIZE];  // the place whose ground is to be planted
 static _Atomic int planting;     // the background thread is at work
 // In the background: finds the wanted area's ground in the game's memory and plants it, unless that was done before.
 static void find_and_plant(void *unused) {
@@ -1556,29 +1651,45 @@ static void find_and_plant(void *unused) {
     atomic_store(&planting, 0);
 }
 
-// Looked at a few times a second. The game says the map and the area (sGameControl +0x48, +0x49).
-static void area_pick(void) {
+// The place on screen, for the menu. Empty: neither a village nor a hunt.
+static char here[PLACE_SIZE];
+static bool nothing_grows_here;
+
+// The game says it in sGameControl: +0x4C the village (0xFF on a hunt), +0x48 the map, +0x49 the area.
+static void where_we_are(char place[PLACE_SIZE]) {
+    enum { VILLAGES = 8, ON_A_HUNT = 0xFF };
     uint32_t game_control = read_game_u32(MAIN_BASE + 0x188CA48u);
-    uint32_t map_and_area = game_control ? read_game_u32(game_control + 0x48) : 0xFFFF;
-    char name[16];
-    snprintf(name, sizeof name, "m%02ua%02u", map_and_area & 0xFF, map_and_area >> 8 & 0xFF);
+    uint8_t now[5];  // from +0x48 on
+    place[0] = 0;
+    if (!game_control || !read_game(game_control + 0x48, now, sizeof now)) return;
+    if (now[4] < VILLAGES) snprintf(place, PLACE_SIZE, "v%02u", now[4]);
+    else if (now[4] == ON_A_HUNT && now[0] < 100 && now[1] < 100) snprintf(place, PLACE_SIZE, "m%02ua%02u", now[0], now[1]);
+}
+
+// Looked at a few times a second.
+static void area_pick(void) {
+    char place[PLACE_SIZE];
+    where_we_are(place);
 
     Area *found = NULL;
     for (int i = 0; i < AREA_COUNT; i++) {
         Area *area = &areas[i];
         if (!is_done(area)) continue;
-        if (!strncmp(area->name, name, 6) && is_loaded(atomic_load(&area->model), area->name)) {
+        if (place[0] && !strncmp(area->name, place, strlen(place)) && is_loaded(atomic_load(&area->model), area->name)) {
             found = area;
             area->used = F.frame;
         } else if (F.frame > area->used + FRAMES_UNUSED && !atomic_load(&planting)) {  // left a few minutes ago
             area_free(area);
         }
     }
-    cur = found;
+    bool ignore = ignored_index(place) >= 0;
+    cur = ignore ? NULL : found;
+    if (strcmp(here, place)) strcpy(here, place);
+    nothing_grows_here = found && !found->mesh_count;
     static double last_try;
-    if (cur || strlen(name) != 6 || F.time < last_try + .5 || atomic_load(&planting)) return;
+    if (found || ignore || !place[0] || F.time < last_try + .5 || atomic_load(&planting)) return;
     last_try = F.time;
-    strcpy(wanted, name);
+    strcpy(wanted, place);
     atomic_store(&planting, 1);
     run_in_background(find_and_plant, NULL);
 }
@@ -1759,6 +1870,16 @@ static void draw_cells(VkCommandBuffer cb, const GrassMesh *mesh, const float *v
     }
 }
 
+static bool same_vertices(const PipeInfo *ground, const GrassMesh *mesh) {
+    if (mesh->stride != ground->stride + GRASS_BYTES || mesh->lit != ground->vertex_shader->lit) return false;
+    for (uint32_t i = 0; i < ground->attribute_count; i++) {
+        VkFormat format = ground->attributes[i].format;
+        bool texture_place = format == VK_FORMAT_R16G16_SFLOAT || format == VK_FORMAT_R16G16B16A16_SFLOAT;
+        if (texture_place && ground->attributes[i].offset == mesh->uv) return true;
+    }
+    return false;
+}
+
 // Draws a mesh's grass, right after the port has drawn the mesh with the pipeline "ground". false: not (yet) possible.
 static bool draw_grass(VkCommandBuffer cb, PipeInfo *ground, const GrassMesh *mesh) {
     int state = atomic_load(&ground->state);
@@ -1767,7 +1888,7 @@ static bool draw_grass(VkCommandBuffer cb, PipeInfo *ground, const GrassMesh *me
         run_in_background(build_grass, ground);
         return false;
     }
-    if (state != READY || mesh->stride != ground->stride + GRASS_BYTES) return false;
+    if (state != READY || !same_vertices(ground, mesh)) return false;
     const float *mapped_vp = draw_vp();
     if (!mapped_vp) return false;
     float vp[16];  // (a copy: it is read again for every cell)
@@ -1889,7 +2010,7 @@ static void log_why_no_grass(uint32_t index_count) {
         if (mesh->index_count != index_count || mesh->reported) continue;
         const char *why = NULL;
         if (!ground) why = "its shader is not known";
-        else if (mesh->stride != ground->stride + GRASS_BYTES) why = "another vertex format";
+        else if (!same_vertices(ground, mesh)) why = "another vertex format";
         else if (!draw_at_origin()) why = "not at the origin";
         if (!why) continue;
         mesh->reported = 1;
@@ -1903,7 +2024,7 @@ static void draw_grass_on_mesh(VkCommandBuffer cb, PipeInfo *ground, uint32_t in
     for (uint32_t i = 0; i < cur->mesh_count; i++) {
         GrassMesh *mesh = &cur->meshes[i];
         if (mesh->index_count != index_count || mesh->last_pass == F.pass) continue;
-        if (mesh->stride != ground->stride + GRASS_BYTES || !draw_at_origin()) continue;
+        if (!same_vertices(ground, mesh) || !draw_at_origin()) continue;
         if (draw_grass(cb, ground, mesh)) mesh->last_pass = F.pass;
         return;
     }

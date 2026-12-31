@@ -9,7 +9,7 @@
 
 // ------------------------------------------------------------------ what the menu shows
 enum { ANY_FILTER = 0xFF, WITH_CEL = 1 << 1, WITH_LINES = 1 << 1 | 1 << 2 | 1 << 3 };
-typedef enum { ITEM_SECTION, ITEM_SWITCH, ITEM_CHOICE, ITEM_WHOLE, ITEM_SLIDER } ItemKind;
+typedef enum { ITEM_SECTION, ITEM_SWITCH, ITEM_CHOICE, ITEM_WHOLE, ITEM_SLIDER, ITEM_HERE, ITEM_IGNORED } ItemKind;
 typedef struct {
     ItemKind kind;
     const char *label;
@@ -28,12 +28,17 @@ static const MenuItem menu_items[] = {
      "Everything\0Everything, no lines on plants\0Only hunters and monsters\0",
      "Hunters and monsters: everything that moves with bones, so also Palicoes and small monsters", WITH_CEL},
     {ITEM_SLIDER, "Line thickness", &C.outline, 0, 4, "%.2f", "0 = no lines", WITH_LINES},
+    {ITEM_SWITCH, "Lines get thinner with distance", &C.outline_scales, 0, 0, NULL,
+     "Off: the same width at any distance", WITH_CEL},
     {ITEM_SLIDER, "Steps of light", &C.bands, 2, 6, "%.0f",
      "Fewer look more like a cartoon. Near the camera it only shows with Texture detail below 1", WITH_CEL},
     {ITEM_SLIDER, "Texture detail", &C.texture_detail, 0, 1, "%.2f", "1 keeps all of it, 0 paints it flat", WITH_CEL},
 
     {ITEM_SECTION, "Grass", NULL, 0, 0, NULL, NULL, ANY_FILTER},
     {ITEM_SWITCH, "Grass on", &C.grass, 0, 0, NULL, NULL, ANY_FILTER},
+    {ITEM_HERE, "Ignore grass for this area", NULL, 0, 0, NULL,
+     "No grass where you are now, by day or by night. Click again to bring it back", ANY_FILTER},
+    {ITEM_IGNORED, "Areas without grass (untick one to bring its grass back):", NULL, 0, 0, NULL, NULL, ANY_FILTER},
     {ITEM_SLIDER, "Blade height", &C.height, 5, 100, "%.0f", "100 = 1 metre", ANY_FILTER},
     {ITEM_SLIDER, "Blade width", &C.width, 0.5f, 10, "%.1f", NULL, ANY_FILTER},
     {ITEM_WHOLE, "Blades in a tuft", &C.blades, 1, MAXBLADE, "%d", "More blades cost FPS", ANY_FILTER},
@@ -101,6 +106,63 @@ static bool menu_switch(const MenuItem *item) {
     *setting = on;
     return true;
 }
+// The game's name of a hunting map, in the game's language. NULL: not loaded.
+static const char *map_name(unsigned map) {
+    enum { ENTRY_OF_MAP = 0x1634F74, TEXTS = 0x1899220, QUEST_TEXTS = 2, MAPS = 28 };
+    static char names[MAPS][48];
+    if (map >= MAPS) return NULL;
+    char *name = names[map];
+    if (name[0]) return name;
+    uint32_t entry = read_game_u32(MAIN_BASE + ENTRY_OF_MAP + map * 4);
+    uint32_t files = read_game_u32(read_game_u32(read_game_u32(read_game_u32(MAIN_BASE + TEXTS) + 0x5C)));
+    uint32_t file = read_game_u32(files + QUEST_TEXTS * 4);
+    if (!file || entry >= read_game_u32(file + 0x88)) return NULL;
+    uint32_t text = read_game_u32(read_game_u32(file + 0x98) + entry * 4);
+    size_t length = 0;
+    while (length + 1 < sizeof names[0] && read_game(text + (uint32_t)length, name + length, 1) && name[length]) length++;
+    name[length] = 0;
+    return length ? name : NULL;
+}
+static void place_name(const char *place, char *out, size_t size) {
+    static const char *const villages[] = {"Hub", "Bherna", "Kokoto", "Pokke", "Yukumo", "Palico Ranch", "Soaratorium",
+                                           "Hunters' Pub"};
+    unsigned map = 0, area = 0;
+    if (sscanf(place, "v%2u", &map) == 1 && map < sizeof villages / sizeof *villages) {
+        snprintf(out, size, "%s", villages[map]);
+    } else if (sscanf(place, "m%2ua%2u", &map, &area) == 2) {
+        char number[16], where[16];
+        snprintf(number, sizeof number, "Map %u", map);
+        snprintf(where, sizeof where, area ? "area %u" : "camp", area);
+        const char *name = map_name(map);
+        snprintf(out, size, "%s, %s", name ? name : number, where);
+    } else {
+        snprintf(out, size, "%s", place);
+    }
+}
+static bool menu_here(const MenuItem *item) {
+    char place[PLACE_SIZE], name[80];
+    memcpy(place, here, sizeof place);
+    if (!place[0]) return false;
+    place_name(place, name, sizeof name);
+    ImGui.TextWrapped("You are here: %s%s", name, nothing_grows_here ? " (no green ground, so no grass)" : "");
+    bool ignore = ignored_index(place) >= 0;
+    bool changed = ImGui.Checkbox(item->label, &ignore);
+    if (changed) set_ignored(place, ignore);
+    return changed;
+}
+static bool menu_ignored(const MenuItem *item) {
+    if (ignored_count) ImGui.TextWrapped("%s", item->label);
+    for (int i = 0; i < ignored_count; i++) {
+        char name[80], label[96];
+        bool ignore = true;
+        place_name(ignored[i], name, sizeof name);
+        snprintf(label, sizeof label, "%.79s##%.7s", name, ignored[i]);  // (ImGui does not show what follows ##)
+        if (!ImGui.Checkbox(label, &ignore)) continue;
+        set_ignored(ignored[i], false);
+        return true;
+    }
+    return false;
+}
 static bool menu_item(const MenuItem *item) {  // true: the player changed it
     bool changed = false;
     switch (item->kind) {
@@ -111,6 +173,11 @@ static bool menu_item(const MenuItem *item) {  // true: the player changed it
         changed = ImGui.SliderInt(item->label, item->value, (int)item->low, (int)item->high, item->format,
                                   SLIDER_STAYS_IN_RANGE);
         break;
+    case ITEM_HERE:
+        if (!here[0]) return false;
+        changed = menu_here(item);
+        break;
+    case ITEM_IGNORED: changed = menu_ignored(item); break;
     case ITEM_SLIDER:
         changed = ImGui.SliderFloat(item->label, item->value, item->low, item->high, item->format,
                                     SLIDER_STAYS_IN_RANGE);
@@ -139,6 +206,7 @@ static void menu_draw(void) {
         C = defaults;
         changed = true;
     }
+    ImGui.SetItemTooltip("The list of areas without grass stays as it is");
     if (changed) settings_changed();
     ImGui.PopID();
 }

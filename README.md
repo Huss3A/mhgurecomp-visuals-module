@@ -1,6 +1,6 @@
 # Visuals engine module for MHGU Recomp
 
-Moving grass on the hunting maps, cel shading and other picture filters for *Monster Hunter Generations Ultimate* on
+Moving grass on the hunting maps and in villages, cel shading and other picture filters for *Monster Hunter Generations Ultimate* on
 [MHGURecomp](https://github.com/morerokk/MHGURecomp) (Windows; Linux as a test build). It is an *engine module*: a native library the port loads from
 its `engine_modules/` folder. It is not a mod and not a Forge plugin, and it does not work on Switch or in an emulator. It is
 maintained here, not by the port's maintainers: please report problems with it here.
@@ -27,8 +27,10 @@ In the game: Forge menu (Insert) > Plugin UI > Visuals. Changes show at once and
 explanations, are in `engine_modules\visuals\visuals.ini`, which is read again whenever you save it.
 
 - **Grass** is on from the start: height, width, density, distance, colour, wind. Hunters and monsters press it down.
+  "Ignore grass for this area" takes it away where you are; a list below it brings it back.
 - **Filters** are off at first. **F6** takes the next one: cel shading, painting, ink, vivid, film, old photograph, night.
 - **Cel shading** is for hunters and monsters only, unless you choose "Everything". Textures keep their detail.
+  "Lines get thinner with distance" is off at first: outlines then have the same width at any distance.
 - Saturation, contrast, warmth, vignette and sharpness work with any filter or none.
 
 ![Cel shading only on hunters and monsters](docs/characters.jpg)
@@ -38,8 +40,8 @@ Measured on a Radeon RX 9070 XT at 3440x1440: grass costs about 5 to 8 percent o
 that is too much, lower "Blades in a tuft", "Density" or "Distance".
 
 ## Known limits
-- Made and tested with MHGURecomp 0.24.1; 1.0.0 also ran for a player on 0.24.2. On 0.25 grass needs 1.1.1 or newer, which has not been tried in the game on 0.25 yet. The module depends on the port's internals, so a new release of the port may break it.
-- Grass grows only where a hunting map's ground is green.
+- Made with MHGURecomp 0.24.1 and played on 0.25.3, there so far in a village. On 0.25 grass needs 1.1.1 or newer. The module depends on the port's internals, so a new release of the port may break it.
+- Grass grows only where the ground is green: none in Pokke, Yukumo, the Soaratorium and the Hunters' Pub, and hardly any in the Jungle.
 - No filters with MSAA.
 - **Not tested:** online play. Reports are welcome.
 

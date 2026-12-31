@@ -42,7 +42,7 @@ typedef struct {
     float size[4];        // width, height, TextureDetail, not used
     float look[4];        // filter, outline, bands, saturation
     float colour[4];      // contrast, warmth, vignette, sharpen
-    float cel[4];         // CelTarget, not used, not used, not used
+    float cel[4];         // CelTarget, OutlineScales, not used, not used
 } ScreenConstants;
 
 // ---- small helpers that create Vulkan objects
@@ -431,7 +431,7 @@ static bool screen_constants(const Post *p, ScreenConstants *out) {
         .size = {(float)p->w, (float)p->h, C.texture_detail},
         .look = {(float)C.filter, C.outline, C.bands, C.saturation},
         .colour = {C.contrast, C.warmth, C.vignette, C.sharpen},
-        .cel = {(float)C.cel_target},
+        .cel = {(float)C.cel_target, (float)C.outline_scales},
     };
     static bool logged;
     if (C.debug && !logged) {

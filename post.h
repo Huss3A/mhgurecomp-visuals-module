@@ -21,7 +21,7 @@
     "  vec4 size;\n"       /* width, height (pixels), TextureDetail, not used */ \
     "  vec4 look;\n"       /* filter number, outline thickness, steps of light, saturation */ \
     "  vec4 colour;\n"     /* contrast, warmth, vignette, sharpen */ \
-    "  vec4 cel;\n"        /* CelTarget, not used .. */ \
+    "  vec4 cel;\n"        /* CelTarget, OutlineScales, not used .. */ \
     "} pc;\n" \
     "#define PICTURE_SIZE     pc.size.xy\n" \
     "#define TEXTURE_DETAIL   pc.size.z\n" \
@@ -35,7 +35,9 @@
     "#define SHARPEN          pc.colour.w\n" \
     "#define NO_PLANT_LINES   (int(pc.cel.x + 0.5) == 1)\n" \
     "#define ONLY_CHARACTERS  (int(pc.cel.x + 0.5) == 2)\n" \
+    "#define LINES_SCALE      (pc.cel.y > 0.5)\n" \
     "const float SKY = 0.99999;\n" /* a depth value from here on is the sky: nothing was drawn there */ \
+    "const float FULL_LINES = 800.0;\n" /* so far away lines keep their full width (OutlineScales) */ \
     "const float GOLDEN_ANGLE = 2.39996;\n" /* turning by this each time spreads points evenly over a disc */ \
     /* A value of the depth picture (0 to 1) as the distance from the camera. */ \
     "float distance_of(float depth) {\n" \
@@ -179,11 +181,12 @@ static const char *PICTURE_FS =
     "\n"
     // Outlines of the cel shading: how strong a line is here (0 to 1). The line lies on what is BEHIND, just outside
     // the edge, so that it covers nothing of a hunter or a weapon.
-    "float lines(vec2 uv, float z, float thickness) {\n"
+    // How far this point lies behind what is around it on a circle (as a part of its distance), and the nearest point of
+    // the circle, that is what stands in front.
+    "float step_back(vec2 uv, float z, vec2 radius, out float front_z, out vec2 front_uv) {\n"
     "  float strength = 0.0;\n"
-    "  float front_z = z;\n"  // the nearest point around, that is what stands in front, and where it is
-    "  vec2 front_uv = uv;\n"
-    "  vec2 radius = pixel * thickness;\n"
+    "  front_z = z;\n"
+    "  front_uv = uv;\n"
     "  for (int i = 0; i < 8; i++) {\n"
     "    float angle = float(i) * 0.3927;\n"  // 22.5 degrees
     "    vec2 offset = vec2(cos(angle), sin(angle)) * radius;\n"
@@ -195,14 +198,35 @@ static const char *PICTURE_FS =
     "      front_uv = one_side < other_side ? uv + offset : uv - offset;\n"
     "    }\n"
     "  }\n"
+    "  return strength;\n"
+    "}\n"
+    "float lines(vec2 uv, float z, float thickness) {\n"
+    "  float front_z;\n"
+    "  vec2 front_uv;\n"
+    "  float strength = step_back(uv, z, pixel * thickness, front_z, front_uv);\n"
+    // OutlineScales: up to 8 m away the line has its full width, from there on it gets thinner like what it goes
+    // around. A line thinner than a pixel is a fainter one instead: it would flicker.
+    "  float faint = 1.0;\n"
+    "  if (LINES_SCALE && front_z > FULL_LINES && strength > 0.0) {\n"
+    "    float width = thickness * FULL_LINES / front_z;\n"
+    "    strength = step_back(uv, z, pixel * max(width, 1.0), front_z, front_uv);\n"
+    "    faint = clamp(width, 0.5, 1.0);\n"
+    "  }\n"
+    // Around a character (this point is not on one itself): far away it stands as far before the grass as near the
+    // camera, but that is less as a part of the distance.
+    "  bool around_character = ONLY_CHARACTERS && !is_marked(uv);\n"
+    "  float easier = around_character ? min(1.0, FULL_LINES / front_z) : 1.0;\n"
+    "  strength /= easier;\n"
     "  strength = max(smoothstep(0.03, 0.07, strength), 0.4 * smoothstep(0.012, 0.03, strength))\n"
-    "      * (1.0 - smoothstep(5000.0, 14000.0, front_z));\n"
+    "      * (1.0 - smoothstep(5000.0, 14000.0, front_z)) * faint;\n"
     "  if (strength <= 0.0 || !gets_lines(front_uv)) return 0.0;\n"
+    // (no leaves there, and what is thin is an arm or a weapon)
+    "  if (around_character) return strength;\n"
     "\n"
     // Leaves, stalks and weeds get no line. How they are found: on two rings around the point in front, near and far
     // change more often than the two times of a clean outline.
     "  float changes_seen = 0.0;\n"
-    "  radius = pixel * 8.0 * pc.size.y / 1080.0;\n"
+    "  vec2 radius = pixel * 8.0 * pc.size.y / 1080.0;\n"
     "  for (int ring = 0; ring < 2; ring++) {\n"
     "    float last_is_far = 0.0;\n"
     "    float changes = 0.0;\n"

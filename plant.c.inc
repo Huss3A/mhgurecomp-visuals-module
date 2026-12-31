@@ -69,17 +69,25 @@ static uint32_t *loaded_resources(uint32_t *count) {
     return read_block(manager + place, size);
 }
 
-// The model of a map area, by day or by night, whichever is loaded. area: like m02a04. 0: not loaded.
-static uint32_t find_area_model(const char *area, char *name) {
+// Is this the ground of a place? place: a map's area like m02a04, or a village like v01 (where_we_are in visuals.c).
+//   stage\m02d\m02a04d\m02a04d   by day; n at night
+//   stage\v01\v01a00\v01a00      a village; other models in the same folder are houses and the like
+static bool is_ground_of(const char *path, const char *place) {
+    const char *file = strrchr(path, '\\');
+    if (!file || strncmp(path, "stage\\", 6) || strncmp(file + 1, place, strlen(place))) return false;
+    if (place[0] != 'v') return strlen(file + 1) == 7;
+    return strlen(file + 1) == 6 && file - path > 7 && file[-7] == '\\' && !strncmp(file - 6, file + 1, 6);
+}
+// The model of a place's ground, and its name (like m02a04d or v01a00). 0: not loaded.
+static uint32_t find_area_model(const char *place, char *name) {
     uint32_t count;
     uint32_t *table = loaded_resources(&count);
     uint32_t model = 0;
     for (uint32_t i = 0; table && i < count && !model; i++) {
         Resource resource;
         if (!table[i] || !read_resource(table[i], TYPE_MODEL, &resource)) continue;
-        const char *file = strrchr(resource.path, '\\');
-        if (!file || strncmp(resource.path, "stage\\", 6) || strncmp(file + 1, area, 6) || strlen(file + 1) != 7) continue;
-        strcpy(name, file + 1);
+        if (!is_ground_of(resource.path, place)) continue;
+        strcpy(name, strrchr(resource.path, '\\') + 1);
         model = table[i];
     }
     free(table);
@@ -256,6 +264,13 @@ static bool green_on_average(const Picture *picture) {
         for (int c = 0; c < 3; c++) sum[c] += picture->pixels[i * 4 + c];
     return is_green((float)(sum[0] / count), (float)(sum[1] / count), (float)(sum[2] / count));
 }
+// A picture of leaves or of a whole plant is cut out: around it the texture is empty. Grass painted on the ground has no
+// empty places (in the game's maps: none at all, against a fifth and more). Both are called "kusa" there.
+static bool is_cut_out(const Picture *picture) {
+    int count = picture->width * picture->height, empty = 0;
+    for (int i = 0; i < count; i++) empty += picture->pixels[i * 4 + 3] < 40;
+    return empty > count / 20;
+}
 
 // ------------------------------------------------------------------ the ground
 #define NAME_BYTES 128
@@ -366,13 +381,19 @@ static bool read_ground(uint32_t model, Ground *ground) {
 // ------------------------------------------------------------------ geometry
 typedef struct {
     int uv, colour;  // where they are in a vertex
+    bool lit;        // no colour, but the place in the light map instead (the middle of a village)
 } VertexFormat;
 static bool vertex_format(const GameMesh *mesh, VertexFormat *format) {
     uint32_t stride = mesh->flags >> 16 & 0xFF;
     switch (mesh->format) {
-    case 0x207D603B: *format = (VertexFormat){16, 20}; return stride == 24;
-    case 0x49B4F02D: *format = (VertexFormat){20, 24}; return stride == 28;
-    case 0x926FD032: *format = (VertexFormat){20, 28}; return stride == 32;
+    case 0x207D603B: *format = (VertexFormat){16, 20, false}; return stride == 24;
+    case 0xD1A4703C: *format = (VertexFormat){16, 20, true}; return stride == LIT_STRIDE;
+    case 0x49B4F02D: *format = (VertexFormat){20, 24, false}; return stride == 28;
+    case 0x926FD032: *format = (VertexFormat){20, 28, false}; return stride == 32;
+    // with a second texture place, which the ground makes no use of
+    case 0xA14E0040: *format = (VertexFormat){16, 24, false}; return stride == 28;
+    case 0x9399C037: *format = (VertexFormat){20, 28, false}; return stride == 32;
+    case 0xB6681038: *format = (VertexFormat){20, 28, false}; return stride == 36;
     default: return false;
     }
 }
@@ -397,6 +418,7 @@ static uint16_t to_half(float value) {
 
 typedef struct {
     float place[3], uv[2], colour[4];  // colour: 0 to 255
+    float light[2];                    // the place in the light map
 } Corner;
 typedef struct {
     uint16_t corners[3];
@@ -453,7 +475,9 @@ static bool surface_open(const Ground *ground, const GameMesh *mesh, Surface *su
         memcpy(corner->place, vertex, 12);
         memcpy(uv, vertex + surface->format.uv, 4);
         for (int k = 0; k < 2; k++) corner->uv[k] = from_half(uv[k]);
-        for (int k = 0; k < 4; k++) corner->colour[k] = vertex[surface->format.colour + k];
+        for (int k = 0; k < 4; k++) corner->colour[k] = surface->format.lit ? 255 : vertex[surface->format.colour + k];
+        memcpy(uv, vertex + surface->format.colour, 4);
+        for (int k = 0; k < 2; k++) corner->light[k] = surface->format.lit ? from_half(uv[k]) : 0;
     }
     surface->triangles = malloc(mesh->index_count * sizeof *surface->triangles);
     const uint16_t *indices = ground->indices + mesh->first_index;
@@ -505,6 +529,7 @@ static inline Corner random_point(const Surface *surface, const Triangle *triang
     MIX(place[0]), MIX(place[1]), MIX(place[2]);
     MIX(uv[0]), MIX(uv[1]);
     MIX(colour[0]), MIX(colour[1]), MIX(colour[2]), MIX(colour[3]);
+    MIX(light[0]), MIX(light[1]);
 #undef MIX
     *nearest = triangle->corners[share[1] > share[0] ? (share[2] > share[1] ? 2 : 1) : (share[2] > share[0] ? 2 : 0)];
     return point;
@@ -528,8 +553,14 @@ static bool is_path(const Surface *surface) {
         for (int c = 0; c < 3; c++) sum += surface->corners[i].colour[c];
     return sum / (float)(3 * surface->mesh->vertex_count) >= 13;
 }
+// In a village solid things lie on the grass: rugs, logs, flat stones. They get a map of their own, where height is the
+// height of the ground and amount is 1 under a thing. (Not on the hunting maps: nothing of the kind lies there.)
+#define THING_LOWEST 1.0f    // so far above the ground a thing is: lower is ground that touches the grass,
+#define THING_HIGHEST 70.0f  // higher leaves room for the grass
+typedef enum { NOTE_PATH, NOTE_GROUND, NOTE_THING } Note;
+
 // Goes through the squares whose middle is in the triangle, seen from above.
-static void note_triangle(const Surface *surface, const Triangle *triangle, Cover *map) {
+static void note_triangle(const Surface *surface, const Triangle *triangle, Cover *map, Note note) {
     const Corner *a = &surface->corners[triangle->corners[0]];
     const Corner *b = &surface->corners[triangle->corners[1]];
     const Corner *c = &surface->corners[triangle->corners[2]];
@@ -554,7 +585,17 @@ static void note_triangle(const Surface *surface, const Triangle *triangle, Cove
             float u = 1 - v - w;
             if (u < 0 || v < 0 || w < 0) continue;
             Cover *cover = &map[z * COVER_SIDE + x];
-            cover->height = a->place[1] * u + b->place[1] * v + c->place[1] * w;
+            float height = a->place[1] * u + b->place[1] * v + c->place[1] * w;
+            if (note == NOTE_GROUND) {
+                cover->height = fmaxf(cover->height, height);
+                continue;
+            }
+            if (note == NOTE_THING) {
+                float above = height - cover->height;
+                if (above > THING_LOWEST && above < THING_HIGHEST) cover->amount = 1;
+                continue;
+            }
+            cover->height = height;
             if (cover->amount >= 1) continue;
             const float uv[2] = {a->uv[0] * u + b->uv[0] * v + c->uv[0] * w, a->uv[1] * u + b->uv[1] * v + c->uv[1] * w};
             const uint8_t *pixel = texel(surface->picture, uv);
@@ -568,8 +609,11 @@ static void note_triangle(const Surface *surface, const Triangle *triangle, Cove
 // ------------------------------------------------------------------ planting
 static bool is_grass(const Surface *surface) {
     static const char *const words[] = {"kusa", "jimen", "shiba", "koke", "grass"};  // grass, ground, lawn, moss
+    const char *name = surface->picture->name;
+    if (strstr(name, "kinokoke")) return false;  // moss on a tree
+    if (!strstr(name, "jimen") && is_cut_out(surface->picture)) return false;  // (ground can have holes: clover)
     bool named = false;
-    for (size_t i = 0; i < sizeof words / sizeof *words; i++) named |= strstr(surface->picture->name, words[i]) != NULL;
+    for (size_t i = 0; i < sizeof words / sizeof *words; i++) named |= strstr(name, words[i]) != NULL;
     return named && green_on_average(surface->picture);
 }
 
@@ -600,8 +644,13 @@ static void add_tuft(Tufts *tufts, const Surface *surface, const Triangle *trian
     memcpy(tuft, point->place, 12);
     uint16_t uv[2] = {to_half(point->uv[0]), to_half(point->uv[1])};
     memcpy(tuft + surface->format.uv, uv, 4);
-    for (int i = 0; i < 4; i++) tuft[surface->format.colour + i] = (uint8_t)point->colour[i];
-    if (surface->overlay) tuft[surface->format.colour + 3] = 255;
+    if (surface->format.lit) {
+        uint16_t light[2] = {to_half(point->light[0]), to_half(point->light[1])};
+        memcpy(tuft + surface->format.colour, light, 4);
+    } else {
+        for (int i = 0; i < 4; i++) tuft[surface->format.colour + i] = (uint8_t)point->colour[i];
+        if (surface->overlay) tuft[surface->format.colour + 3] = 255;
+    }
 
     uint8_t *own = tuft + surface->stride;
     uint32_t bits = chance_bits(chance);
@@ -615,7 +664,8 @@ static void add_tuft(Tufts *tufts, const Surface *surface, const Triangle *trian
     tufts->cell[tufts->count++] = (uint16_t)cell_of(point->place);
 }
 
-static void plant_surface(const Surface *surface, Cover *map, Tufts *tufts, Chance *chance) {
+// things: NULL on the hunting maps
+static void plant_surface(const Surface *surface, Cover *map, Cover *things, Tufts *tufts, Chance *chance) {
     for (int t = 0; t < surface->triangle_count; t++) {
         const Triangle *triangle = &surface->triangles[t];
         int tries = random_count(chance, triangle->area / 1e4f * TUFTS_PER_SQUARE_METRE);
@@ -625,6 +675,7 @@ static void plant_surface(const Surface *surface, Cover *map, Tufts *tufts, Chan
             Cover *cover = cover_at(map, point.place);
             const uint8_t *pixel = texel(surface->picture, point.uv);
             if (!cover || !green_texel(pixel)) continue;
+            if (things && things[cover - map].amount > 0) continue;
             float covered = 0;
             if (surface->overlay) {
                 if (point.colour[3] * (float)pixel[3] / 255 <= 110) continue;
@@ -678,6 +729,20 @@ static void sort_into_cells(const Tufts *tufts, uint32_t size, uint8_t *out, Gra
     free(next);
 }
 
+static void note_things(const Ground *ground, Cover *things) {
+    for (Note note = NOTE_GROUND; note <= NOTE_THING; note++) {
+        for (uint32_t i = 0; i < ground->mesh_count; i++) {
+            Surface surface;
+            bool ok = surface_open(ground, &ground->meshes[i], &surface);
+            bool grass = ok && is_grass(&surface);
+            bool wanted = note == NOTE_GROUND ? grass : ok && !grass && !surface.overlay;
+            for (int t = 0; wanted && t < surface.triangle_count; t++)
+                note_triangle(&surface, &surface.triangles[t], things, note);
+            surface_close(&surface);
+        }
+    }
+}
+
 // Fills the area's meshes and data. false: the ground could not be read.
 static bool plant_area(Area *area) {
     Ground ground;
@@ -686,6 +751,12 @@ static bool plant_area(Area *area) {
         Chance chance = 0x9E3779B9;
         Cover *map = calloc((size_t)COVER_SIDE * (size_t)COVER_SIDE, sizeof *map);
         for (int i = 0; i < COVER_SIDE * COVER_SIDE; i++) map[i].height = -1e9f;
+        Cover *things = NULL;
+        if (area->name[0] == 'v') {
+            things = malloc((size_t)COVER_SIDE * (size_t)COVER_SIDE * sizeof *things);
+            memcpy(things, map, (size_t)COVER_SIDE * (size_t)COVER_SIDE * sizeof *things);
+            note_things(&ground, things);
+        }
         area->meshes = calloc(ground.mesh_count + 1, sizeof *area->meshes);
         for (int pass = 0; pass < 2; pass++) {  // first the paths, then the grass around them
             for (uint32_t i = 0; i < ground.mesh_count; i++) {
@@ -696,15 +767,17 @@ static bool plant_area(Area *area) {
                 }
                 bool path = pass == 0 && is_path(&surface);
                 for (int t = 0; path && t < surface.triangle_count; t++)
-                    note_triangle(&surface, &surface.triangles[t], map);
+                    note_triangle(&surface, &surface.triangles[t], map, NOTE_PATH);
                 if (pass == 1 && is_grass(&surface)) {
                     Tufts tufts = {0};
-                    plant_surface(&surface, map, &tufts, &chance);
+                    plant_surface(&surface, map, things, &tufts, &chance);
                     if (tufts.count >= MIN_TUFTS) {
                         GrassMesh *mesh = &area->meshes[area->mesh_count++];
                         mesh->index_count = surface.mesh->index_count;
                         mesh->tuft_count = tufts.count;
                         mesh->stride = surface.stride + GRASS_BYTES;
+                        mesh->lit = surface.format.lit;
+                        mesh->uv = (uint32_t)surface.format.uv;
                         mesh->offset = area->size;
                         size_t bytes = (size_t)tufts.count * mesh->stride;
                         area->data = realloc(area->data, area->size + bytes);
@@ -717,6 +790,7 @@ static bool plant_area(Area *area) {
                 surface_close(&surface);
             }
         }
+        free(things);
         free(map);
     }
     ground_free(&ground);
