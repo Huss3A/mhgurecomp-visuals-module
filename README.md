@@ -60,7 +60,7 @@ Measured on a Radeon RX 9070 XT at 3440x1440: grass costs about 5 to 8 percent o
 that is too much, lower "Blades in a tuft", "Density" or "Distance".
 
 ## Known limits
-- Made with MHGURecomp 0.24.1 and played on 0.25.3, there so far in a village. On 0.25 grass needs 1.1.1 or newer. The module depends on the port's internals, so a new release of the port may break it.
+- Made with MHGURecomp 0.24.1 and played on 0.25.3. On 0.25 grass needs 1.1.1 or newer. The module depends on the port's internals, so a new release of the port may break it.
 - Grass grows only where the ground is green: none in Pokke, Yukumo, the Soaratorium and the Hunters' Pub, and hardly any in the Jungle.
 - No filters with MSAA.
 - **Not tested:** online play. Reports are welcome.
