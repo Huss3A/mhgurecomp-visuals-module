@@ -29,7 +29,8 @@ explanations, are in `engine_modules\visuals\visuals.ini`, which is read again w
 - **Grass** is on from the start: height, width, density, distance, colour, wind. Hunters and monsters press it down.
   "Ignore grass for this area" takes it away where you are; a list below it brings it back.
 - **Filters** are off at first. **F6** takes the next one: cel shading, painting, ink, vivid, film, old photograph, night.
-- **Cel shading** is for hunters and monsters only, unless you choose "Everything". Textures keep their detail.
+- **Cel shading** is for hunters and monsters only, unless you choose "Everything". Textures keep their detail;
+  "Detail far away" at 0 paints distant ones over.
   "Lines get thinner with distance" is off at first: outlines then have the same width at any distance.
 - Saturation, contrast, warmth, vignette and sharpness work with any filter or none.
 

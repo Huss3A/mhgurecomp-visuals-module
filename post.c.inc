@@ -39,7 +39,7 @@ static VkShaderModule screen_vs, picture_fs;
 // The values the screen shaders get. The layout must match SCREEN_CONSTANTS in post.h.
 typedef struct {
     float projection[4];  // depth A, depth B, x scale, y scale
-    float size[4];        // width, height, TextureDetail, not used
+    float size[4];        // width, height, TextureDetail, FarDetail
     float look[4];        // filter, outline, bands, saturation
     float colour[4];      // contrast, warmth, vignette, sharpen
     float cel[4];         // CelTarget, OutlineScales, not used, not used
@@ -428,7 +428,7 @@ static bool screen_constants(const Post *p, ScreenConstants *out) {
     float y_scale = sqrtf(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
     *out = (ScreenConstants){
         .projection = {depth_a, depth_b, x_scale, y_scale},
-        .size = {(float)p->w, (float)p->h, C.texture_detail},
+        .size = {(float)p->w, (float)p->h, C.texture_detail, C.far_detail},
         .look = {(float)C.filter, C.outline, C.bands, C.saturation},
         .colour = {C.contrast, C.warmth, C.vignette, C.sharpen},
         .cel = {(float)C.cel_target, (float)C.outline_scales},

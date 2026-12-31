@@ -18,13 +18,14 @@
 #define SCREEN_CONSTANTS \
     "layout(push_constant) uniform ScreenConstants {\n" \
     "  vec4 projection;\n" /* depth A, depth B, x scale, y scale */ \
-    "  vec4 size;\n"       /* width, height (pixels), TextureDetail, not used */ \
+    "  vec4 size;\n"       /* width, height (pixels), TextureDetail, FarDetail */ \
     "  vec4 look;\n"       /* filter number, outline thickness, steps of light, saturation */ \
     "  vec4 colour;\n"     /* contrast, warmth, vignette, sharpen */ \
     "  vec4 cel;\n"        /* CelTarget, OutlineScales, not used .. */ \
     "} pc;\n" \
     "#define PICTURE_SIZE     pc.size.xy\n" \
     "#define TEXTURE_DETAIL   pc.size.z\n" \
+    "#define FAR_DETAIL       pc.size.w\n" \
     "#define FILTER           int(pc.look.x + 0.5)\n" \
     "#define OUTLINE          pc.look.y\n" \
     "#define BANDS            pc.look.z\n" \
@@ -251,8 +252,10 @@ static const char *PICTURE_FS =
     // The cel shading's colour of a pixel. scale = picture height / 1080.
     "vec3 cel(vec2 uv, float z, bool sky, float scale) {\n"
     "  bool grass = is_grass(uv);\n"
-    // How much of the texture stays: near the camera all of it (with TextureDetail 1), far away it is painted over.
-    "  float keep = TEXTURE_DETAIL * (1.0 - smoothstep(2500.0, 7000.0, z));\n"
+    // How much of the texture stays: near the camera as TextureDetail says, far away also as FarDetail says. The module's
+    // own grass is always painted over far away: it is calmer that way.
+    "  float near = 1.0 - smoothstep(2500.0, 7000.0, z);\n"
+    "  float keep = TEXTURE_DETAIL * mix(grass ? 0.0 : FAR_DETAIL, 1.0, near);\n"
     "  vec3 colour = sky || keep < 1.0 ? paint(uv, int(clamp(2.0 * scale + 0.5, 2.0, 5.0))) : colour_at(uv);\n"
     "  if (!sky && keep < 1.0) colour = mix(colour, colour_at(uv), keep);\n"
     "  float bands = max(BANDS, 2.0);\n"

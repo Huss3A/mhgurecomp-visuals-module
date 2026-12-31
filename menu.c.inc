@@ -33,6 +33,8 @@ static const MenuItem menu_items[] = {
     {ITEM_SLIDER, "Steps of light", &C.bands, 2, 6, "%.0f",
      "Fewer look more like a cartoon. Near the camera it only shows with Texture detail below 1", WITH_CEL},
     {ITEM_SLIDER, "Texture detail", &C.texture_detail, 0, 1, "%.2f", "1 keeps all of it, 0 paints it flat", WITH_CEL},
+    {ITEM_SLIDER, "Detail far away", &C.far_detail, 0, 1, "%.2f",
+     "1 keeps distant textures as sharp as near ones, 0 paints them over", WITH_CEL},
 
     {ITEM_SECTION, "Grass", NULL, 0, 0, NULL, NULL, ANY_FILTER},
     {ITEM_SWITCH, "Grass on", &C.grass, 0, 0, NULL, NULL, ANY_FILTER},

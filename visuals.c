@@ -143,6 +143,7 @@ typedef struct {
     int outline_scales;                 // cel shading: 1 = the lines get thinner with distance, 0 = always as wide
     float bands;                        // cel shading: steps of light
     float texture_detail;               // cel shading: 1 = textures as they are, 0 = flattened
+    float far_detail;                   // the same from about 25 m on, as a part of texture_detail
     int cel_target;                     // cel shading: what gets it, CEL_EVERYTHING to CEL_CHARACTERS
     float saturation, contrast, warmth, vignette, sharpen;
     int debug;
@@ -165,6 +166,7 @@ static const Settings defaults = {
     .outline = 1.8f,
     .bands = 3,
     .texture_detail = 1,
+    .far_detail = 1,
     .cel_target = CEL_CHARACTERS,
     .saturation = 1,
     .contrast = 1,
@@ -199,6 +201,7 @@ static const struct {
     {"CelTarget", &C.cel_target, INT_SETTING},
     {"Bands", &C.bands, FLOAT_SETTING},
     {"TextureDetail", &C.texture_detail, FLOAT_SETTING},
+    {"FarDetail", &C.far_detail, FLOAT_SETTING},
     {"Saturation", &C.saturation, FLOAT_SETTING},
     {"Contrast", &C.contrast, FLOAT_SETTING},
     {"Warmth", &C.warmth, FLOAT_SETTING},
