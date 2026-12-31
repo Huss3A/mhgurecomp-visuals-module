@@ -38,7 +38,7 @@ Measured on a Radeon RX 9070 XT at 3440x1440: grass costs about 5 to 8 percent o
 that is too much, lower "Blades in a tuft", "Density" or "Distance".
 
 ## Known limits
-- Made and tested with MHGURecomp 0.24.1; 1.0.0 also ran for a player on 0.24.2. It depends on the port's internals, so a new release of the port may break it.
+- Made and tested with MHGURecomp 0.24.1; 1.0.0 also ran for a player on 0.24.2. On 0.25 grass needs 1.1.1 or newer, which has not been tried in the game on 0.25 yet. The module depends on the port's internals, so a new release of the port may break it.
 - Grass grows only where a hunting map's ground is green.
 - No filters with MSAA.
 - **Not tested:** online play. Reports are welcome.

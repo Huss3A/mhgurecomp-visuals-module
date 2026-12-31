@@ -17,8 +17,7 @@
 
 // ------------------------------------------------------------------ what the game has loaded
 #define RESOURCE_MANAGER 0x2126A64u  // in the game's program: where the table is
-#define RESOURCE_TABLE 0x4034u       // in the resource manager
-#define RESOURCE_COUNT 0x3C00
+#define TABLE_CODE 0xBC6F48u         // two instructions of the game: the table's place in the manager, and its size
 #define TYPE_MODEL 0x58A15856u
 #define TYPE_MATERIAL 0x2749C8A8u
 #define TYPE_TEXTURE 0x241F5DEBu
@@ -45,12 +44,37 @@ static void *read_block(uint32_t address, size_t size) {  // to be freed; NULL: 
     return NULL;
 }
 
+// The number that an ARM instruction puts into a register (movw or mov); 0: it is another instruction.
+static uint32_t number_in(uint32_t instruction) {
+    uint32_t low = instruction & 0xFFF;
+    if ((instruction & 0xFFF00000u) == 0xE3000000u) return (instruction >> 4 & 0xF000) | low;  // movw
+    if ((instruction & 0xFFFF0000u) != 0xE3A00000u) return 0;                                  // mov
+    uint32_t value = low & 0xFF, turn = (low >> 8) * 2;
+    return turn ? value >> turn | value << (32 - turn) : value;
+}
+// The addresses of everything the game has loaded (0: an empty place). To be freed. NULL: not found.
+// The game's table has 15360 places at +0x4034. The port moved and enlarged it after 0.24.2, and changed the game's
+// instructions to match, so they are asked.
+static uint32_t *loaded_resources(uint32_t *count) {
+    uint32_t manager = read_game_u32(MAIN_BASE + RESOURCE_MANAGER);
+    uint32_t place = number_in(read_game_u32(MAIN_BASE + TABLE_CODE));
+    uint32_t size = number_in(read_game_u32(MAIN_BASE + TABLE_CODE + 4));
+    *count = size / 4;
+    if (!manager) return NULL;
+    if (!place || !size || size > 4u << 20) {
+        static atomic_bool told;
+        if (!atomic_exchange(&told, true)) LOG("the game's table of loaded files was not found: no grass\n");
+        return NULL;
+    }
+    return read_block(manager + place, size);
+}
+
 // The model of a map area, by day or by night, whichever is loaded. area: like m02a04. 0: not loaded.
 static uint32_t find_area_model(const char *area, char *name) {
-    uint32_t manager = read_game_u32(MAIN_BASE + RESOURCE_MANAGER);
-    uint32_t *table = manager ? read_block(manager + RESOURCE_TABLE, RESOURCE_COUNT * 4) : NULL;
+    uint32_t count;
+    uint32_t *table = loaded_resources(&count);
     uint32_t model = 0;
-    for (int i = 0; table && i < RESOURCE_COUNT && !model; i++) {
+    for (uint32_t i = 0; table && i < count && !model; i++) {
         Resource resource;
         if (!table[i] || !read_resource(table[i], TYPE_MODEL, &resource)) continue;
         const char *file = strrchr(resource.path, '\\');
@@ -63,10 +87,10 @@ static uint32_t find_area_model(const char *area, char *name) {
 }
 // The materials have the same path as the model.
 static uint32_t find_materials(const char *path) {
-    uint32_t manager = read_game_u32(MAIN_BASE + RESOURCE_MANAGER);
-    uint32_t *table = manager ? read_block(manager + RESOURCE_TABLE, RESOURCE_COUNT * 4) : NULL;
+    uint32_t count;
+    uint32_t *table = loaded_resources(&count);
     uint32_t materials = 0;
-    for (int i = 0; table && i < RESOURCE_COUNT && !materials; i++) {
+    for (uint32_t i = 0; table && i < count && !materials; i++) {
         Resource resource;
         if (table[i] && read_resource(table[i], TYPE_MATERIAL, &resource) && !strcmp(resource.path, path)) materials = table[i];
     }
