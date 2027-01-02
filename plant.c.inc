@@ -257,12 +257,35 @@ static const uint8_t *texel(const Picture *picture, const float *uv) {
 static bool green_texel(const uint8_t *pixel) {
     return is_green(pixel[0], pixel[1], pixel[2]);
 }
-static bool green_on_average(const Picture *picture) {
+static void average_colour(const Picture *picture, float *out) {
     double sum[3] = {0};
     int count = picture->width * picture->height;
     for (int i = 0; i < count; i++)
         for (int c = 0; c < 3; c++) sum[c] += picture->pixels[i * 4 + c];
-    return is_green((float)(sum[0] / count), (float)(sum[1] / count), (float)(sum[2] / count));
+    for (int c = 0; c < 3; c++) out[c] = (float)(sum[c] / count);
+}
+static bool green_on_average(const Picture *picture) {
+    float colour[3];
+    average_colour(picture, colour);
+    return is_green(colour[0], colour[1], colour[2]);
+}
+// Some maps number their grounds (m01a06d-grd04, m03a09d-g00), so the name does not tell a meadow from gravel. The colour
+// does: gravel with moss between the stones is green too, but a greyer green. At night a meadow is bluish, so what counts
+// is how far green stands out from both other colours.
+static float greenness(float r, float g, float b) {
+    return g > 40 ? (g - (r + b) / 2) / ((r + g + b) / 3) : 0;
+}
+static bool is_numbered_ground(const Picture *picture) {
+    const char *number = strstr(picture->name, "-g");
+    if (!number) return false;
+    number += strncmp(number, "-grd", 4) ? 2 : 4;
+    return *number >= '0' && *number <= '9';
+}
+static bool is_meadow(const Picture *picture) {
+    float colour[3];
+    average_colour(picture, colour);
+    float green = greenness(colour[0], colour[1], colour[2]);
+    return green > .29f || (green > .21f && colour[1] > colour[2] * 1.5f);  // (bluish gravel: up to .28, other gravel: .20)
 }
 // A picture of leaves or of a whole plant is cut out: around it the texture is empty. Grass painted on the ground has no
 // empty places (in the game's maps: none at all, against a fifth and more). Both are called "kusa" there.
@@ -432,6 +455,8 @@ typedef struct {  // a mesh, unpacked: only the triangles that face up
     const uint8_t *vertices;
     uint32_t stride;
     bool overlay;  // see-through, lies on other ground
+    bool meadow;   // a numbered ground with grass on it
+    bool hides;    // no grass of the ground below grows through it, not even where it is green itself
     Corner *corners;
     Triangle *triangles;
     int triangle_count;
@@ -462,6 +487,9 @@ static bool surface_open(const Ground *ground, const GameMesh *mesh, Surface *su
     surface->picture = &ground->pictures[material];
     if (!surface->picture->pixels) return false;
     surface->overlay = !strncmp(ground->names[material], "XfBA", 4);
+    bool numbered = is_numbered_ground(surface->picture);
+    surface->meadow = numbered && is_meadow(surface->picture);
+    surface->hides = surface->overlay && numbered;  // (gravel, or a meadow with its own grass)
     uint64_t start = mesh->stream + (uint64_t)mesh->first_vertex * surface->stride;
     if (start + (uint64_t)mesh->vertex_count * surface->stride > ground->vertex_bytes) return false;
     if ((uint64_t)mesh->first_index + mesh->index_count > ground->index_count || mesh->index_count < 3) return false;
@@ -600,7 +628,7 @@ static void note_triangle(const Surface *surface, const Triangle *triangle, Cove
             const float uv[2] = {a->uv[0] * u + b->uv[0] * v + c->uv[0] * w, a->uv[1] * u + b->uv[1] * v + c->uv[1] * w};
             const uint8_t *pixel = texel(surface->picture, uv);
             float opacity = (a->colour[3] * u + b->colour[3] * v + c->colour[3] * w) / 255;
-            float amount = green_texel(pixel) ? 0 : opacity * (float)pixel[3] / 255;
+            float amount = green_texel(pixel) && !surface->hides ? 0 : opacity * (float)pixel[3] / 255;
             if (amount > cover->amount) cover->amount = amount;
         }
     }
@@ -612,6 +640,7 @@ static bool is_grass(const Surface *surface) {
     const char *name = surface->picture->name;
     if (strstr(name, "kinokoke") || strstr(name, "mizukusa")) return false;  // moss on a tree, water lilies
     if (!strstr(name, "jimen") && is_cut_out(surface->picture)) return false;  // (ground can have holes: clover)
+    if (is_numbered_ground(surface->picture)) return surface->meadow;
     bool named = false;
     for (size_t i = 0; i < sizeof words / sizeof *words; i++) named |= strstr(name, words[i]) != NULL;
     return named && green_on_average(surface->picture);
@@ -674,7 +703,8 @@ static void plant_surface(const Surface *surface, Cover *map, Cover *things, Tuf
             Corner point = random_point(surface, triangle, chance, &nearest);
             Cover *cover = cover_at(map, point.place);
             const uint8_t *pixel = texel(surface->picture, point.uv);
-            if (!cover || !green_texel(pixel)) continue;
+            bool green = surface->meadow ? greenness(pixel[0], pixel[1], pixel[2]) > .12f : green_texel(pixel);
+            if (!cover || !green) continue;
             if (things && things[cover - map].amount > 0) continue;
             float covered = 0;
             if (surface->overlay) {
