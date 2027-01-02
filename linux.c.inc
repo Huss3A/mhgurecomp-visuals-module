@@ -79,6 +79,9 @@ static uint64_t file_time(const char *path) {
 static bool replace_file(const char *new_path, const char *path) {
     return !rename(new_path, path);
 }
+static void make_folder(const char *path) {
+    mkdir(path, 0755);
+}
 
 static const bool *(*sdl_keyboard_state)(int *count);  // the port's SDL3; NULL: not found, so no filter key
 static bool key_is_down(int key) {

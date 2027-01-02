@@ -1,6 +1,10 @@
-// The shaders (GLSL) of the screen stage in post.c.inc: outlines, filters and colours. The stage runs once a frame
-// between the 3D scene's passes and the game's own effects (bloom, depth of field), so the HUD is never touched.
-// PICTURE_FS does all of it in one go and reads a copy of the picture.
+// The shaders (GLSL) of the screen stage in post.c.inc: contact shading (soft shade where things touch, worked out from
+// the depth picture), outlines and filters. The stage runs once a frame between the 3D scene's passes and the game's
+// own effects (bloom, depth of field), so the HUD is never touched.
+//
+//   CONTACT_FS       works out the contact shading, at half size
+//   PICTURE_FS       filter, outlines, contact shading and colours in one go; reads a copy of the picture
+//   CONTACT_ONLY_FS  the short way when only the contact shading is on
 //
 // Distances are in game units (1 unit = about 1 cm). Colours are as the game has them before its own brightness curve,
 // so the numbers look darker here than on screen. "uv" is a place in the picture from 0 to 1.
@@ -14,11 +18,12 @@
     "  gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);\n" \
     "}\n"
 
-// The values PICTURE_FS gets. The layout must match ScreenConstants in post.c.inc.
+// The values all screen shaders get. The layout must match ScreenConstants in post.c.inc.
 #define SCREEN_CONSTANTS \
     "layout(push_constant) uniform ScreenConstants {\n" \
     "  vec4 projection;\n" /* depth A, depth B, x scale, y scale */ \
     "  vec4 size;\n"       /* width, height (pixels), TextureDetail, FarDetail */ \
+    "  vec4 contact;\n"    /* on or off, radius, strength, how far away it still shows */ \
     "  vec4 look;\n"       /* filter number, outline thickness, steps of light, saturation */ \
     "  vec4 colour;\n"     /* contrast, warmth, vignette, sharpen */ \
     "  vec4 cel;\n"        /* CelTarget, OutlineScales, not used .. */ \
@@ -26,6 +31,10 @@
     "#define PICTURE_SIZE     pc.size.xy\n" \
     "#define TEXTURE_DETAIL   pc.size.z\n" \
     "#define FAR_DETAIL       pc.size.w\n" \
+    "#define CONTACT_ON       (pc.contact.x > 0.5)\n" \
+    "#define CONTACT_RADIUS   pc.contact.y\n" \
+    "#define CONTACT_STRENGTH pc.contact.z\n" \
+    "#define CONTACT_REACH    pc.contact.w\n" \
     "#define FILTER           int(pc.look.x + 0.5)\n" \
     "#define OUTLINE          pc.look.y\n" \
     "#define BANDS            pc.look.z\n" \
@@ -38,6 +47,7 @@
     "#define ONLY_CHARACTERS  (int(pc.cel.x + 0.5) == 2)\n" \
     "#define LINES_SCALE      (pc.cel.y > 0.5)\n" \
     "const float SKY = 0.99999;\n" /* a depth value from here on is the sky: nothing was drawn there */ \
+    "const float FULL_TURN = 6.2832;\n" \
     "const float FULL_LINES = 800.0;\n" /* so far away lines keep their full width (OutlineScales) */ \
     "const float GOLDEN_ANGLE = 2.39996;\n" /* turning by this each time spreads points evenly over a disc */ \
     /* A value of the depth picture (0 to 1) as the distance from the camera. */ \
@@ -45,12 +55,113 @@
     "  return pc.projection.y / min(depth + pc.projection.x, -1e-9);\n" \
     "}\n"
 
+// Contact shading is worked out for every second pixel in both directions, with the distance it belongs to beside it
+// (CONTACT_FS). This brings it to full size and averages its noise away without crossing edges: 4 x 4 of those pixels
+// around the place, in 8 reads of 4. Pixels at another distance than z hardly count.
+#define CONTACT_SHADE \
+    "float contact_shade(vec2 pixel_position, float z) {\n" \
+    "  vec2 position = pixel_position * 0.5 - 0.25;\n" \
+    "  vec2 whole = floor(position);\n" \
+    "  vec2 part = position - whole;\n" \
+    "  vec2 texel = 1.0 / vec2(textureSize(shade_picture, 0));\n" \
+    "  vec4 column_weights = vec4(1.0 - part.x, 1.0, 1.0, part.x);\n" \
+    "  vec4 row_weights = vec4(1.0 - part.y, 1.0, 1.0, part.y);\n" \
+    "  float sum = 0.0;\n" \
+    "  float total_weight = 0.0;\n" \
+    "  for (int y = 0; y < 2; y++) {\n" \
+    "    for (int x = 0; x < 2; x++) {\n" \
+    "      vec2 uv = (whole + vec2(x, y) * 2.0) * texel;\n" \
+    "      vec4 shades = textureGather(shade_picture, uv, 0);\n" \
+    "      vec4 distance_error = abs(textureGather(shade_picture, uv, 1) - z) / (z * 0.012 + 2.0);\n" \
+    /* The small second part: where nothing lies at this distance (a thin blade), the nearest in distance counts. */ \
+    "      vec4 weights = max(1.0 - distance_error, 0.0) + 1e-3 / (1.0 + distance_error * distance_error);\n" \
+    "      vec2 columns = vec2(column_weights[x * 2], column_weights[x * 2 + 1]);\n" \
+    "      vec2 rows = vec2(row_weights[y * 2], row_weights[y * 2 + 1]);\n" \
+    /* (the order in which textureGather returns its four pixels) */ \
+    "      weights *= vec4(columns.x * rows.y, columns.y * rows.y, columns.y * rows.x, columns.x * rows.x);\n" \
+    "      sum += dot(shades, weights);\n" \
+    "      total_weight += dot(weights, vec4(1.0));\n" \
+    "    }\n" \
+    "  }\n" \
+    "  return sum / total_weight;\n" \
+    "}\n"
+
+// ---------------------------------------- contact shading
+// For each pixel: look at 14 points around it. The more of them stand out above its surface, the darker it gets.
+static const char *CONTACT_FS =
+    "#version 450\n"
+    SCREEN_CONSTANTS
+    "layout(set = 0, binding = 0) uniform sampler2D depth_picture;\n"
+    "layout(location = 0) out vec4 result;\n"  // x: light that is left (1 = no shade), y: distance
+    "\n"
+    // The point of the scene that is seen at uv, relative to the camera (z = distance).
+    "vec3 point_at(vec2 uv) {\n"
+    "  float z = distance_of(textureLod(depth_picture, uv, 0.0).x);\n"
+    "  return vec3((uv * 2.0 - 1.0) * z / pc.projection.zw, z);\n"
+    "}\n"
+    "\n"
+    // The direction the surface faces, from the neighbour pixels. Of left and right (above and below) the one that
+    // is nearer in depth counts: the other may lie beyond an edge.
+    "vec3 surface_normal(vec2 uv, vec3 point, vec2 pixel) {\n"
+    "  vec3 left = point - point_at(uv - vec2(pixel.x, 0));\n"
+    "  vec3 right = point_at(uv + vec2(pixel.x, 0)) - point;\n"
+    "  vec3 above = point - point_at(uv - vec2(0, pixel.y));\n"
+    "  vec3 below = point_at(uv + vec2(0, pixel.y)) - point;\n"
+    "  vec3 along_x = abs(left.z) < abs(right.z) ? left : right;\n"
+    "  vec3 along_y = abs(above.z) < abs(below.z) ? above : below;\n"
+    "  vec3 normal = normalize(cross(along_x, along_y));\n"
+    "  if (dot(normal, point) > 0.0) normal = -normal;\n"  // (always towards the camera)
+    "  return normal;\n"
+    "}\n"
+    "\n"
+    "void main() {\n"
+    "  vec2 pixel = 1.0 / PICTURE_SIZE;\n"
+    "  vec2 uv = (floor(gl_FragCoord.xy) * 2.0 + 0.5) * pixel;\n"  // (this picture has half the size)
+    "  float depth = textureLod(depth_picture, uv, 0.0).x;\n"
+    "  vec3 point = point_at(uv);\n"
+    "  result = vec4(1.0, min(point.z, 60000.0), 0.0, 0.0);\n"  // (60000: near the most a 16-bit float can hold)
+    "  if (depth >= SKY) return;\n"
+    "  vec3 normal = surface_normal(uv, point, pixel);\n"
+    "\n"
+    "  float radius_pixels = CONTACT_RADIUS * pc.projection.w * 0.5 * pc.size.y / point.z;\n"
+    "  float fade = 1.0 - smoothstep(CONTACT_REACH * 0.5, CONTACT_REACH, point.z);\n"
+    "  if (radius_pixels < 1.5 || fade <= 0.0) return;\n"
+    "  radius_pixels = min(radius_pixels, pc.size.y * 0.22);\n"
+    "\n"
+    // Every pixel turns its 14 points by another angle; contact_shade averages the noise this makes.
+    "  float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));\n"
+    "  float start_angle = FULL_TURN * noise;\n"
+    "  float jitter = fract(start_angle * 7.13);\n"
+    "  float sum = 0.0;\n"
+    "  float count = 0.0;\n"
+    "  const int POINTS = 14;\n"
+    "  for (int i = 0; i < POINTS; i++) {\n"
+    "    float reach = (float(i) + 0.35 + 0.6 * jitter) / float(POINTS);\n"
+    "    float angle = start_angle + float(i) * GOLDEN_ANGLE;\n"
+    "    reach = reach * reach;\n"  // (more points close by)
+    "    vec2 direction = vec2(cos(angle), sin(angle));\n"
+    "    vec2 other_uv = uv + direction * max(radius_pixels * reach, 1.0 + float(i) * 0.3) * pixel;\n"
+    "    if (any(lessThan(other_uv, vec2(0))) || any(greaterThan(other_uv, vec2(1)))) continue;\n"
+    "    vec3 to_other = point_at(other_uv) - point;\n"
+    "    float length_squared = dot(to_other, to_other);\n"
+    "    float height = dot(to_other, normal) / sqrt(length_squared + 1e-4);\n"  // above the surface, -1 to 1
+    "    float nearness = clamp(1.0 - length_squared / (CONTACT_RADIUS * CONTACT_RADIUS), 0.0, 1.0);\n"
+    // 0.12, and more far away: flat ground must not shade itself through rounding errors.
+    "    sum += max(height - 0.12 - point.z * 1.5e-5, 0.0) * nearness;\n"
+    "    count += 1.0;\n"
+    "  }\n"
+    "  float light_left = 1.0 - sum / max(count, 1.0) * 2.4;\n"
+    "  light_left = clamp(light_left, 0.0, 1.0);\n"
+    "  result.x = mix(1.0, light_left, fade);\n"
+    "}\n";
+
 // ---------------------------------------- filters, outlines, colours
 static const char *PICTURE_FS =
     "#version 450\n"
     SCREEN_CONSTANTS
     "layout(set = 0, binding = 0) uniform sampler2D depth_picture;\n"
     "layout(set = 0, binding = 1) uniform sampler2D colour_picture;\n"
+    "layout(set = 0, binding = 2) uniform sampler2D shade_picture;\n"
     "layout(location = 0) out vec4 result;\n"
     "vec2 pixel;\n"  // the size of one pixel in uv
     "\n"
@@ -84,6 +195,8 @@ static const char *PICTURE_FS =
     "  if (ONLY_CHARACTERS) return is_marked(uv);\n"
     "  return !(NO_PLANT_LINES && is_marked(uv));\n"
     "}\n"
+    "\n"
+    CONTACT_SHADE
     "\n"
     // Smooth areas of colour with hard borders (a Kuwahara filter): takes the photo look out of textures.
     // Of the four squares that touch in this pixel, the one with the most even colour gives its average.
@@ -249,8 +362,8 @@ static const char *PICTURE_FS =
     "  return strength * (1.0 - 0.95 * smoothstep(2.5, 4.0, changes_seen));\n"
     "}\n"
     "\n"
-    // The cel shading's colour of a pixel. scale = picture height / 1080.
-    "vec3 cel(vec2 uv, float z, bool sky, float scale) {\n"
+    // The cel shading's colour of a pixel. scale = picture height / 1080, shade = contact shading (1 = none).
+    "vec3 cel(vec2 uv, float z, bool sky, float shade, float scale) {\n"
     "  bool grass = is_grass(uv);\n"
     // How much of the texture stays: near the camera as TextureDetail says, far away also as FarDetail says. The module's
     // own grass is always painted over far away: it is calmer that way.
@@ -273,21 +386,22 @@ static const char *PICTURE_FS =
     "\n"
     // The light in steps, never far from the real light. Near the camera (up to 12 m) there are no steps: they left
     // cloudy patches on faces and armour. They fade in from 12 to 30 m and get softer again further away.
-    "  float stepped_light = clamp(max(in_steps(light * 1.3, bands) / 1.18, 0.62 / bands),\n"
-    "                              light * mix(0.74, 0.88, keep),\n"
-    "                              light * mix(1.22, 1.1, keep));\n"
+    "  float smooth_light = light * mix(1.0, shade, 0.6);\n"
+    "  float stepped_light = clamp(max(in_steps(smooth_light * 1.3, bands) / 1.18, 0.62 / bands),\n"
+    "                              smooth_light * mix(0.74, 0.88, keep),\n"
+    "                              smooth_light * mix(1.22, 1.1, keep));\n"
     "  float steps_near = mix(1.0, smoothstep(1200.0, 3000.0, z), TEXTURE_DETAIL);\n"
     "  float steps_far = 0.8 - 0.55 * smoothstep(1500.0, 5000.0, z);\n"
-    "  float wanted = mix(light, stepped_light, min(steps_near, steps_far)) * texture_part;\n"
+    "  float wanted = mix(smooth_light, stepped_light, min(steps_near, steps_far)) * texture_part;\n"
     "  colour *= (wanted * wanted) / (own * own);\n"
     "  return max(mix(vec3(brightness(colour)), colour, 1.18), 0.0);\n"
     "}\n"
     "\n"
     // Ink drawing: black, hatching or paper, by how bright the (painted) colour is.
-    "vec3 ink(vec3 colour, vec2 uv, bool sky, float scale) {\n"
+    "vec3 ink(vec3 colour, vec2 uv, bool sky, float shade, float scale) {\n"
     "  const vec3 INK = vec3(0.03, 0.028, 0.035);\n"
     "  const vec3 PAPER = vec3(0.40, 0.385, 0.35);\n"
-    "  float light = brightness(colour);\n"
+    "  float light = brightness(colour) * shade;\n"
     "  if (sky) light = max(light, 0.3);\n"
     "  float hatching = step(0.5, fract((gl_FragCoord.x + gl_FragCoord.y) / (5.0 * scale)));\n"
     "  float paper = light < 0.045 ? 0.0 : light < 0.13 ? hatching : 1.0;\n"
@@ -344,14 +458,22 @@ static const char *PICTURE_FS =
     "    colour = paint(uv, int(clamp((number == 2 ? 5.0 : 3.0) * scale + 0.5, 2.0, 9.0)));\n"
     "  }\n"
     "\n"
+    "  float shade = 1.0;\n"
+    "  if (CONTACT_ON && !sky) {\n"
+    "    shade = contact_shade(gl_FragCoord.xy, z);\n"
+    "    shade = clamp(mix(1.0, shade, CONTACT_STRENGTH), 0.0, 1.0);\n"
+    "  }\n"
+    "\n"
     "  if (number == 1) {\n"
-    "    if (gets_cel(uv)) colour = cel(uv, z, sky, scale);\n"
+    "    colour = gets_cel(uv) ? cel(uv, z, sky, shade, scale) : colour * shade;\n"
     "    if (OUTLINE > 0.0) {\n"
     "      float line = lines(uv, z, max(1.0, 1.6 * scale * OUTLINE));\n"
     "      colour = mix(colour, colour * vec3(0.08, 0.07, 0.11), line);\n"
     "    }\n"
     "  } else if (number == 3) {\n"
-    "    colour = ink(colour, uv, sky, scale);\n"
+    "    colour = ink(colour, uv, sky, shade, scale);\n"
+    "  } else {\n"
+    "    colour *= shade;\n"
     "  }\n"
     "  if (OUTLINE > 0.0 && number >= 2 && number <= 3 && !sky) {\n"
     "    float line = drawn_edge(uv, depth, max(1.0, 1.1 * scale * OUTLINE));\n"
@@ -361,4 +483,21 @@ static const char *PICTURE_FS =
     "  colour = colour_settings(colour, uv);\n"
     // The marks have done their work: put back 1, what the game expects there.
     "  result = vec4(max(colour, 0.0), is_grass(uv) || is_marked(uv) ? 1.0 : source.a);\n"
+    "}\n";
+
+// ---------------------------------------- contact shading alone
+// The graphics card multiplies the result onto the picture (blending), so no copy of the picture is needed.
+static const char *CONTACT_ONLY_FS =
+    "#version 450\n"
+    SCREEN_CONSTANTS
+    "layout(set = 0, binding = 0) uniform sampler2D depth_picture;\n"
+    "layout(set = 0, binding = 2) uniform sampler2D shade_picture;\n"
+    "layout(location = 0) out vec4 result;\n"
+    CONTACT_SHADE
+    "void main() {\n"
+    "  float depth = texelFetch(depth_picture, ivec2(gl_FragCoord.xy), 0).x;\n"
+    "  float z = distance_of(depth);\n"
+    "  if (depth >= SKY || z >= CONTACT_REACH) discard;\n"
+    "  float shade = contact_shade(gl_FragCoord.xy, z);\n"
+    "  result = vec4(clamp(mix(1.0, shade, CONTACT_STRENGTH), 0.0, 1.0));\n"
     "}\n";

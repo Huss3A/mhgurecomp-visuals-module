@@ -1,5 +1,5 @@
-// "Visuals": an engine module for MHGU Recomp (Windows and Linux, x64). It adds moving grass on the game's maps and
-// picture filters (cel shading, painting, ink, colours ..).
+// "Visuals": an engine module for MHGU Recomp (Windows and Linux, x64). It adds moving grass on the game's maps,
+// depth on ground and rocks, contact shadows and picture filters (cel shading, painting, ink, colours ..).
 //
 // It changes none of the port's files. The port draws with Vulkan; the module puts its own functions (h_vk...) in front
 // of the port's Vulkan calls. Each of them calls the real function (r_vk...) and notes or adds what the module needs.
@@ -14,13 +14,14 @@
 //      the settings, which area is on screen, and where hunters and monsters stand.
 //   2. The port draws depth, shadows and the 3D scene. After each draw, h_vkCmdDrawIndexed looks whether it was a
 //      ground mesh that has grass, and if so draws its tufts right after it (draw_grass).
+//      With depth on, h_vkCmdBindPipeline takes a copy of the game's pipeline that gives ground and rocks depth.
 //   3. h_vkCmdEndRenderPass notes the last pass with picture and depth: that is the finished 3D scene.
 //   4. The next pass has no depth (particles and bloom, later the HUD). Just before it, h_vkCmdBeginRenderPass runs the
-//      screen stage: outlines, filters and colours (post() in post.c.inc, shaders in post.h).
+//      screen stage: contact shading and filters (post() in post.c.inc, shaders in post.h).
 //
 // Parts of this file: game memory, settings, the port's Vulkan calls, a handle map, pipelines, grass shaders, constants
 // of a draw, the frame's state, grass data, drawing the grass, hooks while drawing, start. In files of their own: the
-// screen stage (post.c.inc, post.h), the section in the Forge menu (menu.c.inc), and what differs between Windows and Linux
+// screen stage (post.c.inc, post.h), depth (relief.c.inc, heights.c.inc, stones.c.inc, paths.c.inc), the section in the Forge menu (menu.c.inc), and what differs between Windows and Linux
 // (windows.c.inc, linux.c.inc).
 //
 // Distances are in game units: 100 units = 1 metre. Matrices are the game's: 16 floats, a point is multiplied from the
@@ -55,6 +56,7 @@ enum { NOT_STARTED, IN_PROGRESS, READY, FAILED };
 //   seconds_now(), milliseconds_now()
 //   file_time(path)                   when it was last written (any unit), 0 = no such file
 //   replace_file(new_path, path)      renames; a file that has the name already is replaced
+//   make_folder(path)                 makes a folder if there is none of that name
 //   keys_start(), key_is_down(key)    is it held down in the game's window? KEY_F1 to KEY_F12 work on both
 //   port_export(name), vulkan_function(name), sdl_function(name)
 //                                     the address of something the port exports, of a Vulkan function, of one of SDL's
@@ -122,6 +124,7 @@ static uint32_t read_game_u32(uint32_t address) {
 
 // ======================================== settings (visuals.ini and the Forge menu)
 #define MAXBLADE 12
+#define MAX_PATH_REACH 900
 enum {
     CEL_EVERYTHING,
     CEL_NO_PLANT_LINES,  // everything, but the game's plants get no lines
@@ -138,6 +141,12 @@ typedef struct {
     float wind, wind_direction;         // strength (0 = still), degrees
     float root_brightness, tip_brightness;
     float tint[3];                      // red, green, blue: 1 = the ground's colour, 0 to 1.99
+    float surface_depth;                // depth on ground and rocks: 0 = off, 1 = as meant, up to 2
+    float path_wear;                    // how much lower stones are in the middle of a path: 0 = not at all, 1 = flat
+    float path_reach;                   // so far beside a path stones have their full height again, in units
+    // contact shading
+    int ao;                             // 1 on, 0 off
+    float ao_radius, ao_strength;
     // filters
     int filter;                         // see filter_name
     float outline;                      // thickness, 0 = no lines
@@ -163,6 +172,10 @@ static const Settings defaults = {
     .root_brightness = .62f,
     .tip_brightness = 1.12f,
     .tint = {1, 1, 1},
+    .path_wear = .6f,
+    .path_reach = 200,
+    .ao_radius = 70,
+    .ao_strength = 1.25f,
     .filter = 0,
     .outline = 1.8f,
     .bands = 3,
@@ -198,6 +211,12 @@ static const struct {
     {"GrassRed", &C.tint[0], FLOAT_SETTING, GRASS},
     {"GrassGreen", &C.tint[1], FLOAT_SETTING, GRASS},
     {"GrassBlue", &C.tint[2], FLOAT_SETTING, GRASS},
+    {"SurfaceDepth", &C.surface_depth, FLOAT_SETTING, PICTURE},
+    {"PathWear", &C.path_wear, FLOAT_SETTING, PICTURE},
+    {"PathReach", &C.path_reach, FLOAT_SETTING, PICTURE},
+    {"ContactShading", &C.ao, INT_SETTING, PICTURE},
+    {"ContactRadius", &C.ao_radius, FLOAT_SETTING, PICTURE},
+    {"ContactStrength", &C.ao_strength, FLOAT_SETTING, PICTURE},
     {"Filter", &C.filter, INT_SETTING, PICTURE},
     {"Outline", &C.outline, FLOAT_SETTING, PICTURE},
     {"OutlineScales", &C.outline_scales, INT_SETTING, PICTURE},
@@ -262,6 +281,12 @@ static void keep_in_range(void) {
     if (C.blades < 1) C.blades = 1;
     if (C.blades > MAXBLADE) C.blades = MAXBLADE;
     if (!(C.detail >= .1f)) C.detail = .1f;  // (written like this it catches "not a number" too)
+    if (!(C.surface_depth >= 0)) C.surface_depth = 0;
+    if (C.surface_depth > 2) C.surface_depth = 2;
+    if (!(C.path_wear >= 0)) C.path_wear = 0;
+    if (C.path_wear > 1) C.path_wear = 1;
+    if (!(C.path_reach >= 0)) C.path_reach = 0;
+    if (C.path_reach > MAX_PATH_REACH) C.path_reach = MAX_PATH_REACH;
     if (C.filter < 0 || C.filter >= FILTER_COUNT) C.filter = 0;
     if (C.cel_target < CEL_EVERYTHING || C.cel_target > CEL_CHARACTERS) C.cel_target = defaults.cel_target;
 }
@@ -464,8 +489,11 @@ static void sync_ini(void) {
 }
 
 // Is there anything for the screen stage to do?
+static bool colours_as_they_are(void) {
+    return !C.filter && C.saturation == 1 && C.contrast == 1 && !C.warmth && !C.vignette && !C.sharpen;
+}
 static bool screen_stage_wanted(void) {
-    return C.filter || C.saturation != 1 || C.contrast != 1 || C.warmth || C.vignette || C.sharpen;
+    return C.ao || !colours_as_they_are();
 }
 
 // The filter key (F6) takes the next filter, while the game's window is the active one.
@@ -516,6 +544,8 @@ static PFN_vkGetPhysicalDeviceFormatProperties p_fmtprops;
     X(vkBindImageMemory) \
     X(vkCmdPipelineBarrier) \
     X(vkCmdCopyImage) \
+    X(vkCmdCopyImageToBuffer) \
+    X(vkCmdClearColorImage) \
     X(vkCreateSampler) \
     X(vkDestroyPipeline) \
     X(vkDestroyRenderPass) \
@@ -542,6 +572,7 @@ DEVICE_FUNCTIONS(X)
     X(vkCreateImage) \
     X(vkDestroyImage) \
     X(vkCreateImageView) \
+    X(vkCmdCopyBufferToImage) \
     X(vkCmdSetViewport) \
     X(vkCmdSetScissor) \
     X(vkQueuePresentKHR) \
@@ -758,6 +789,7 @@ typedef struct PipeInfo {
     _Atomic int state;  // NOT_STARTED to FAILED
     VkPipeline grass_pipeline;
     VkPipelineLayout grass_layout;
+    struct Relief *relief;  // NULL: no depth on what this pipeline draws
 } PipeInfo;
 
 // ---- marks for the cel shading
@@ -868,6 +900,7 @@ static uint32_t ground_stride(const VkGraphicsPipelineCreateInfo *info, const Sr
     return stride < 20 ? 0 : stride;
 }
 
+static void note_relief(PipeInfo *p, const VkGraphicsPipelineCreateInfo *info);  // (relief.c.inc)
 static PipeInfo *copy_pipe_info(const VkGraphicsPipelineCreateInfo *info, Src *vertex_shader, Src *pixel_shader,
                                 uint32_t stride) {
     PipeInfo *p = calloc(1, sizeof *p);
@@ -922,7 +955,11 @@ static VkResult VKAPI_CALL h_vkCreateGraphicsPipelines(VkDevice dev, VkPipelineC
         }
         note_twins(dev, cache, info, out[i], vertex_shader, pixel_shader);
         uint32_t stride = ground_stride(info, vertex_shader);
-        if (stride) mput(&pipe_info, (uint64_t)out[i], copy_pipe_info(info, vertex_shader, pixel_shader, stride));
+        if (stride) {
+            PipeInfo *p = copy_pipe_info(info, vertex_shader, pixel_shader, stride);
+            note_relief(p, info);
+            mput(&pipe_info, (uint64_t)out[i], p);
+        }
     }
     return result;
 }
@@ -1423,10 +1460,12 @@ static SetConstants set_cb4[SET_SLOTS];  // cb4: view * projection
 static uint32_t set_slot(VkDescriptorSet set) {
     return (uint32_t)(((uint64_t)set * 0x9E3779B97F4A7C15ull) >> 40) & (SET_SLOTS - 1);
 }
+static void note_picture(const VkWriteDescriptorSet *write);  // (heights.c.inc)
 static void VKAPI_CALL h_vkUpdateDescriptorSets(VkDevice dev, uint32_t write_count, const VkWriteDescriptorSet *writes,
                                                 uint32_t copy_count, const VkCopyDescriptorSet *copies) {
     for (uint32_t i = 0; i < write_count; i++) {
         const VkWriteDescriptorSet *write = &writes[i];
+        if (C.surface_depth > 0 && write->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) note_picture(write);
         if (write->dstBinding != 3 && write->dstBinding != 4) continue;
         if (write->descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) continue;
         SetConstants *table = write->dstBinding == 4 ? set_cb4 : set_cb3;
@@ -1474,6 +1513,7 @@ static struct {
     // what the port has bound: read by the module, and put back after its own draws
     PipeInfo *ground;  // about the bound pipeline, NULL if it does not draw ground-like meshes
     VkPipeline pipeline;
+    struct Relief *relief;  // the bound pipeline is the one with depth that belongs to this
     VkDescriptorSet sets[MAX_SETS];
     VkBuffer vertex_buffer;
     VkDeviceSize vertex_offset;
@@ -1493,8 +1533,8 @@ static struct {
     uint32_t scene_width, scene_height;
     FbInfo *scene;             // set when the scene's pass has ended: the screen stage runs before the next pass
     bool screen_stage_done;    // .. and has run this frame
-    VkImage stage_depth;       // the scene's depth picture if the screen stage drew this frame ..
-    VkImage last_stage_depth;  // .. and in the last one (0: it did not)
+    VkImage stage_depth;      // the scene's depth picture if the screen stage drew this frame ..
+    VkImage last_stage_depth; // .. and in the last one (0: it did not)
     PipeInfo *scene_pipeline;  // any pipeline of the scene (the screen stage copies its dynamic states)
     // the camera
     float cam[3];  // its place
@@ -1531,13 +1571,22 @@ static VkResult VKAPI_CALL h_vkCreateImage(VkDevice dev, const VkImageCreateInfo
             .samples = info->samples,
         };
         mput(&img_info, (uint64_t)*out, image);
+    } else if (result == VK_SUCCESS && mget(&img_info, (uint64_t)*out)) {
+        mput(&img_info, (uint64_t)*out, NULL);  // (the handle of a destroyed picture came back for a texture)
     }
     return result;
 }
+static void note_surface_view(const VkImageViewCreateInfo *info, VkImageView view);  // (heights.c.inc)
+static void log_depth(void);
+static void note_drawable_view(void);
 static VkResult VKAPI_CALL h_vkCreateImageView(VkDevice dev, const VkImageViewCreateInfo *info,
                                                const VkAllocationCallbacks *allocator, VkImageView *out) {
     VkResult result = r_vkCreateImageView(dev, info, allocator, out);
-    if (result == VK_SUCCESS && mget(&img_info, (uint64_t)info->image)) {
+    if (result != VK_SUCCESS) return result;
+    if (!mget(&img_info, (uint64_t)info->image)) {
+        note_surface_view(info, *out);
+    } else {
+        note_drawable_view();
         ViewInfo *view = malloc(sizeof *view);
         *view = (ViewInfo){info->image, info->format};
         mput(&view_img, (uint64_t)*out, view);
@@ -1592,7 +1641,9 @@ typedef struct {  // a square of ground: drawn or left out as a whole
     uint32_t first, count;  // its tufts
 } Cell;
 typedef struct {  // the grass on one mesh of the ground
-    uint32_t index_count;  // of the ground mesh: this is how a draw is recognised
+    // how a draw of the ground mesh is recognised (draws_mesh)
+    uint32_t index_count;
+    uint32_t middle_index;  // the index halfway through them
     uint32_t stride;       // bytes per tuft: a vertex of the ground mesh and GRASS_BYTES more
     uint32_t uv;           // where the texture place is in the ground's vertex
     bool lit;              // the ground mesh has a light map
@@ -2112,6 +2163,24 @@ static bool draw_grass(VkCommandBuffer cb, PipeInfo *ground, const GrassMesh *me
 #include "post.h"
 #include "post.c.inc"
 
+// ======================================== depth on the map's surfaces
+// Is this draw the one of a certain mesh of the map? Meshes of one map can have the same number of indices (grass and
+// crystals in the Jurassic Frontier, area 3), and the grass would take the other one's texture. So the index halfway is
+// compared too: it differs between all such meshes. If the port's indices cannot be read, the number has to do.
+static bool draws_indices(uint32_t mesh_index_count, uint32_t mesh_middle_index, uint32_t first_index, uint32_t index_count) {
+    if (mesh_index_count != index_count) return false;
+    const void *indices = host_ptr(F.index_buffer, F.index_offset);
+    if (!indices) return true;
+    uint32_t middle = first_index + index_count / 2;
+    return mesh_middle_index == (F.index_type == VK_INDEX_TYPE_UINT16 ? ((const uint16_t *)indices)[middle]
+                                                                      : ((const uint32_t *)indices)[middle]);
+}
+
+#include "stones.c.inc"
+#include "paths.c.inc"
+#include "heights.c.inc"
+#include "relief.c.inc"
+
 static void VKAPI_CALL h_vkDestroyImage(VkDevice dev, VkImage image, const VkAllocationCallbacks *allocator) {
     // The port changes its resolution: what the screen stage has for this picture is of no more use.
     lock_maps();
@@ -2119,6 +2188,7 @@ static void VKAPI_CALL h_vkDestroyImage(VkDevice dev, VkImage image, const VkAll
         if (image && (posts[i].colour == image || posts[i].depth == image)) posts[i].dead = true;
     }
     unlock_maps();
+    surface_changed(image);
     r_vkDestroyImage(dev, image, allocator);
 }
 
@@ -2138,7 +2208,11 @@ static bool marks_wanted(void) {
 static void VKAPI_CALL h_vkCmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint point, VkPipeline pipeline) {
     if (point == VK_PIPELINE_BIND_POINT_GRAPHICS && MINE) {
         F.ground = mget(&pipe_info, (uint64_t)pipeline);
+        F.relief = NULL;
         if (marks_wanted()) pipeline = twin_or_itself(pipeline);
+        if (C.surface_depth > 0 && F.ground && F.target && F.target->depth_index >= 0) {
+            pipeline = relief_or_itself(F.ground, pipeline, &F.relief);
+        }
         F.pipeline = pipeline;
     }
     r_vkCmdBindPipeline(cb, point, pipeline);
@@ -2186,16 +2260,24 @@ static void VKAPI_CALL h_vkCmdSetScissor(VkCommandBuffer cb, uint32_t first, uin
 // ---- draws
 static void VKAPI_CALL h_vkCmdDraw(VkCommandBuffer cb, uint32_t vertices, uint32_t instances, uint32_t first_vertex,
                                    uint32_t first_instance) {
-    if (cb == F.command_buffer) F.draws++;
+    if (cb == F.command_buffer) {
+        F.draws++;
+        if (F.relief) bind_heights(cb, F.relief, false);
+    }
     r_vkCmdDraw(cb, vertices, instances, first_vertex, first_instance);
 }
 
+// Does this draw draw the ground mesh the grass stands on?
+static bool draws_mesh(const GrassMesh *mesh, uint32_t first_index, uint32_t index_count) {
+    return draws_indices(mesh->index_count, mesh->middle_index, first_index, index_count);
+}
+
 // (Debug = 1) Which of the area's grass meshes cannot be drawn, and why: once for each in the log.
-static void log_why_no_grass(uint32_t index_count) {
+static void log_why_no_grass(uint32_t first_index, uint32_t index_count) {
     const PipeInfo *ground = F.ground;
     for (uint32_t i = 0; i < cur->mesh_count; i++) {
         GrassMesh *mesh = &cur->meshes[i];
-        if (mesh->index_count != index_count || mesh->reported) continue;
+        if (mesh->reported || !draws_mesh(mesh, first_index, index_count)) continue;
         const char *why = NULL;
         if (!ground) why = "its shader is not known";
         else if (!same_vertices(ground, mesh)) why = "another vertex format";
@@ -2207,11 +2289,11 @@ static void log_why_no_grass(uint32_t index_count) {
     }
 }
 
-// Draws the grass of the ground mesh that was just drawn, if it has any. A mesh is recognised by its number of indices.
-static void draw_grass_on_mesh(VkCommandBuffer cb, PipeInfo *ground, uint32_t index_count) {
+// Draws the grass of the ground mesh that was just drawn, if it has any.
+static void draw_grass_on_mesh(VkCommandBuffer cb, PipeInfo *ground, uint32_t first_index, uint32_t index_count) {
     for (uint32_t i = 0; i < cur->mesh_count; i++) {
         GrassMesh *mesh = &cur->meshes[i];
-        if (mesh->index_count != index_count || mesh->last_pass == F.pass) continue;
+        if (mesh->last_pass == F.pass || !draws_mesh(mesh, first_index, index_count)) continue;
         if (!same_vertices(ground, mesh) || !draw_at_origin()) continue;
         bool shown = is_shown(mesh), ready = can_draw_grass(ground);
         if (!ready) mesh->waiting = true;
@@ -2223,10 +2305,13 @@ static void draw_grass_on_mesh(VkCommandBuffer cb, PipeInfo *ground, uint32_t in
 
 static void VKAPI_CALL h_vkCmdDrawIndexed(VkCommandBuffer cb, uint32_t index_count, uint32_t instances,
                                           uint32_t first_index, int32_t vertex_offset, uint32_t first_instance) {
+    if (cb == F.command_buffer && F.relief) {
+        bind_heights(cb, F.relief, F.relief->doubtful && is_earth_layer(first_index, index_count));
+    }
     r_vkCmdDrawIndexed(cb, index_count, instances, first_index, vertex_offset, first_instance);
     if (cb != F.command_buffer) return;
     F.draws++;
-    if (C.debug && cur && F.target && F.target->count > 1) log_why_no_grass(index_count);
+    if (C.debug && cur && F.target && F.target->count > 1) log_why_no_grass(first_index, index_count);
 
     PipeInfo *ground = F.ground;
     if (!ground || !F.target || F.target->depth_index < 0) return;
@@ -2243,7 +2328,7 @@ static void VKAPI_CALL h_vkCmdDrawIndexed(VkCommandBuffer cb, uint32_t index_cou
             }
         }
     }
-    if (C.grass && cur) draw_grass_on_mesh(cb, ground, index_count);
+    if (C.grass && cur) draw_grass_on_mesh(cb, ground, first_index, index_count);
 }
 
 // ---- passes
@@ -2269,6 +2354,7 @@ static void VKAPI_CALL h_vkCmdBeginRenderPass(VkCommandBuffer cb, const VkRender
             F.screen_stage_done = true;
             post(cb, F.scene);
         }
+        if (C.surface_depth > 0) heights_step(cb);
         F.target = target;
         F.draws = 0;
         F.pass++;
@@ -2315,9 +2401,11 @@ static void new_frame(void) {
         sync_ini();
     }
     if (dev_ready()) area_pick();
+    if (C.surface_depth > 0 && atomic_load(&heights.state) == READY) pick_paths();
     if (C.debug && F.frame % 300 == 0) {
         LOG("frame %llu: %u tufts, camera %.0f %.0f %.0f\n", (unsigned long long)F.frame, F.tufts,
             F.cam[0], F.cam[1], F.cam[2]);
+        if (C.surface_depth > 0) log_depth();
     }
     F.tufts = 0;
     if (C.grass && cur) find_bodies();
@@ -2375,7 +2463,7 @@ MHGU_ENGINE_MODULE_EXPORT bool mhgu_engine_module_entry(const MhguHost *host, Mh
     read_ini();
     keys_start();
     menu_start();
-    out->name = "Visuals (grass, filters)";
+    out->name = "Visuals (grass, depth, contact shadows, filters)";
     LOG("loaded\n");
     return true;
 }

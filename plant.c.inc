@@ -610,7 +610,7 @@ static void note_triangle(const Surface *surface, const Triangle *triangle, Cove
 static bool is_grass(const Surface *surface) {
     static const char *const words[] = {"kusa", "jimen", "shiba", "koke", "grass"};  // grass, ground, lawn, moss
     const char *name = surface->picture->name;
-    if (strstr(name, "kinokoke")) return false;  // moss on a tree
+    if (strstr(name, "kinokoke") || strstr(name, "mizukusa")) return false;  // moss on a tree, water lilies
     if (!strstr(name, "jimen") && is_cut_out(surface->picture)) return false;  // (ground can have holes: clover)
     bool named = false;
     for (size_t i = 0; i < sizeof words / sizeof *words; i++) named |= strstr(name, words[i]) != NULL;
@@ -774,6 +774,7 @@ static bool plant_area(Area *area) {
                     if (tufts.count >= MIN_TUFTS) {
                         GrassMesh *mesh = &area->meshes[area->mesh_count++];
                         mesh->index_count = surface.mesh->index_count;
+                        mesh->middle_index = ground.indices[surface.mesh->first_index + mesh->index_count / 2];
                         mesh->tuft_count = tufts.count;
                         mesh->stride = surface.stride + GRASS_BYTES;
                         mesh->lit = surface.format.lit;

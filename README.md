@@ -1,11 +1,12 @@
 # Visuals engine module for MHGU Recomp
 
-Moving grass on the hunting maps and in villages, cel shading and other picture filters for *Monster Hunter Generations Ultimate* on
+Moving grass on the hunting maps and in villages, depth on ground and rocks, contact shadows, cel shading and other picture filters for *Monster Hunter Generations Ultimate* on
 [MHGURecomp](https://github.com/morerokk/MHGURecomp) (Windows; Linux as a test build). It is an *engine module*: a native library the port loads from
 its `engine_modules/` folder. It is not a mod and not a Forge plugin, and it does not work on Switch or in an emulator. It is
 maintained here, not by the port's maintainers: please report problems with it here.
 
 ![Grass, and grass with cel shading](docs/grass-and-cel.jpg)
+![The same stones without and with depth](docs/depth.jpg)
 
 ## Install
 1. Download `visuals-module-<version>.zip` from the Releases page. It has the module for Windows and Linux.
@@ -27,7 +28,12 @@ In the game: Forge menu (Insert) > Plugin UI > Visuals. Changes show at once and
 explanations, are in `engine_modules\visuals\visuals.ini`, which is read again whenever you save it.
 
 - **Grass** is on from the start: height, width, density, distance, colour, wind. Hunters and monsters press it down.
-  "Ignore grass for this area" takes it away where you are; a list below it brings it back.
+  "No grass in this area" takes it away where you are; a list below it brings it back.
+- **Ground and rocks: Depth** is off at first; 1 is as meant. Stones in the ground stand up, and cliffs and boulders get relief.
+  On dirt paths people have trodden the stones in: "Flatten rocks on paths" says how much (0 = not at all), "Distance from the
+  path" how far beside it they stand free again.
+- **Contact shadows** are off at first: a soft shade in corners and where things touch. Grassy ground gets clearly darker with
+  them; lower "Strength" if it is too much.
 - **Filters** are off at first. **F6** takes the next one: cel shading, painting, ink, vivid, film, old photograph, night.
 - **Cel shading** is for hunters and monsters only, unless you choose "Everything". Textures keep their detail;
   "Detail far away" at 0 paints distant ones over.
@@ -36,12 +42,12 @@ explanations, are in `engine_modules\visuals\visuals.ini`, which is read again w
 
 
 ### Looks: share your settings as one line
-At the top of the menu, "Copy my look" puts your settings on the clipboard as one line of text, and "Paste a look" applies one
+Under "Share and reset" in the menu, "Copy my look" puts your settings on the clipboard as one line of text, and "Paste a look" applies one
 that you have copied. "Undo the last paste" brings yours back. A line can also be put into `visuals.ini`; save the file and it
 is applied. Your filter key and your areas without grass are never part of a look.
 
-A look has a part for the picture (`Filter=..`), one for the grass (`Grass=..`), or both. A part it doesn't have stays as you
-have it. Some to try:
+A look has a part for the picture (`Filter=..`, also depth and contact shadows), one for the grass (`Grass=..`), or both. A part it doesn't have stays as you
+have it; in a part it has, what the line doesn't name goes back to the default. Some to try:
 
 | Look | Line to copy |
 |---|---|
@@ -56,13 +62,17 @@ have it. Some to try:
 ![Cel shading only on hunters and monsters](docs/characters.jpg)
 ![The settings in the Forge menu](docs/menu.jpg)
 
-Measured on a Radeon RX 9070 XT at 3440x1440: grass costs about 5 to 8 percent of the FPS, cel shading about 12 percent. If
-that is too much, lower "Blades in a tuft", "Density" or "Distance".
+Measured on a Radeon RX 9070 XT at 3440x1440: grass costs about 5 to 8 percent of the FPS, cel shading about 12 percent. Depth costs about
+6 percent and contact shadows about 12 percent, all three with grass about 17 percent (measured in one stony area, Jurassic
+Frontier 5, with the graphics card as the limit). If
+that is too much, lower "Blades in a tuft", "Density" or "View distance" under Grass.
 
 ## Known limits
-- Made with MHGURecomp 0.24.1 and played on 0.25.3. On 0.25 grass needs 1.1.1 or newer. The module depends on the port's internals, so a new release of the port may break it.
+- Made with MHGURecomp 0.24.1 and played on 0.25.6. On 0.25 grass needs 1.1.1 or newer. The module depends on the port's internals, so a new release of the port may break it.
 - Grass grows only where the ground is green: none in Pokke, Yukumo, the Soaratorium and the Hunters' Pub, and hardly any in the Jungle.
-- No filters with MSAA.
+- No filters and contact shadows with MSAA. Depth has not been tried with it.
+- Depth only shapes the surface: the outline of a rock stays as it is. It has been looked at closely in a few areas, so some ground may stay flat or look odd. Please report where (map and area).
+- When depth is on, the module saves what it works out in `engine_modules\visuals\heights` (about 0.3 MB for each texture). The folder can be deleted at any time.
 - **Not tested:** online play. Reports are welcome.
 
 ## Build
@@ -87,9 +97,12 @@ No file of the port is changed. The module redirects the program's Vulkan calls 
    plus blades, so light, shadow, fog and colour are the map's. Blades get simpler with distance.
 3. **Screen stage:** between the 3D scene and the game's own effects, so the HUD is untouched. The scene's picture is copied,
    then one full-screen shader writes the result.
-4. **Only hunters and monsters:** copies of the game's pipelines write a mark into the picture's fourth channel. The screen
+4. **Depth:** a copy of the game's pipeline looks along the camera's line into the surface and takes the texture from where the line
+   meets it. How high stones stand is worked out once from the texture, in the background, and saved. Where the paths are comes
+   from the loaded map.
+5. **Only hunters and monsters:** copies of the game's pipelines write a mark into the picture's fourth channel. The screen
    stage reads it and puts back what the game expects.
-5. **Menu:** drawn after the plugins' sections with the port's own ImGui, found by name in the exe's symbol table. If that
+6. **Menu:** drawn after the plugins' sections with the port's own ImGui, found by name in the exe's symbol table. If that
    fails, the log says so and `visuals.ini` still works.
 
 | File | What |
@@ -97,6 +110,9 @@ No file of the port is changed. The module redirects the program's Vulkan calls 
 | `visuals.c` | the hooks, finding the map area, settings, drawing the grass |
 | `plant.c.inc`, `bc7.c.inc` | planting: reading the ground and its textures from the game's memory |
 | `post.c.inc`, `post.h` | the screen stage and its shaders |
+| `relief.c.inc` | depth: its shader and pipelines |
+| `heights.c.inc`, `stones.c.inc` | how high a texture's stones stand, and the folder it is saved in |
+| `paths.c.inc` | where the map's paths and layers of earth are |
 | `menu.c.inc` | the section in the Forge menu |
 | `windows.c.inc`, `linux.c.inc` | what differs between the two: hooks, files, threads, keys |
 | `engine_module_api.h` | the port's `runtime/engine_module_api.h` |

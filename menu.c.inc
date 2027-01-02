@@ -8,8 +8,13 @@
 // The menu changes the settings (C) directly. The file is written half a second after the last change.
 
 // ------------------------------------------------------------------ what the menu shows
-enum { ANY_FILTER = 0xFF, WITH_CEL = 1 << 1, WITH_LINES = 1 << 1 | 1 << 2 | 1 << 3 };
-typedef enum { ITEM_SECTION, ITEM_SWITCH, ITEM_CHOICE, ITEM_WHOLE, ITEM_SLIDER, ITEM_HERE, ITEM_IGNORED } ItemKind;
+// Sections that fold, each with its state in the title. What only matters with a feature on is shown only then.
+enum { WITH_CEL = 1 << 1, WITH_LINES = 1 << 1 | 1 << 2 | 1 << 3, NO_FILTER = 1 << 0 };
+typedef enum {
+    ITEM_SECTION, ITEM_GROUP, ITEM_SWITCH, ITEM_CHOICE, ITEM_WHOLE, ITEM_SLIDER,
+    ITEM_FILTER_KEY, ITEM_HERE, ITEM_IGNORED, ITEM_LOOKS, ITEM_RESET,
+} ItemKind;
+typedef enum { ALWAYS, DEPTH_ON, SHADOWS_ON, GRASS_ON } Condition;
 typedef struct {
     ItemKind kind;
     const char *label;
@@ -17,55 +22,76 @@ typedef struct {
     float low, high;
     const char *format;   // how a slider shows its number; for a choice: its entries, each ended by \0
     const char *help;     // shown when the mouse rests on it
-    int filters;          // shown only with these filters (a bit for each)
+    Condition condition;  // shown only then,
+    int filters;          // and only with these filters (a bit for each; 0: with any)
 } MenuItem;
 
 static const MenuItem menu_items[] = {
-    {ITEM_SECTION, "Filter", NULL, 0, 0, NULL, NULL, ANY_FILTER},
+    {ITEM_SECTION, "Filter", &C.filter, 0, 0, NULL, NULL, ALWAYS, 0},
     {ITEM_CHOICE, "Filter", &C.filter, 0, 0, "Off\0Cel shading\0Painting\0Ink\0Vivid\0Film\0Old photograph\0Night\0",
-     "The filter key takes the next one", ANY_FILTER},
+     NULL, ALWAYS, 0},
+    {ITEM_FILTER_KEY, "Key for the next filter", NULL, 0, 0, NULL, NULL, ALWAYS, 0},
     {ITEM_CHOICE, "Cel shade", &C.cel_target, 0, 0,
      "Everything\0Everything, no lines on plants\0Only hunters and monsters\0",
-     "Hunters and monsters: everything that moves with bones, so also Palicoes and small monsters", WITH_CEL},
-    {ITEM_SLIDER, "Line thickness", &C.outline, 0, 4, "%.2f", "0 = no lines", WITH_LINES},
+     "Hunters and monsters: everything that moves with bones, so also Palicoes and small monsters", ALWAYS, WITH_CEL},
+    {ITEM_SLIDER, "Line thickness", &C.outline, 0, 4, "%.2f", "0 = no lines", ALWAYS, WITH_LINES},
     {ITEM_SWITCH, "Lines get thinner with distance", &C.outline_scales, 0, 0, NULL,
-     "Off: the same width at any distance", WITH_CEL},
+     "Off: the same width at any distance", ALWAYS, WITH_CEL},
     {ITEM_SLIDER, "Steps of light", &C.bands, 2, 6, "%.0f",
-     "Fewer look more like a cartoon. Near the camera it only shows with Texture detail below 1", WITH_CEL},
-    {ITEM_SLIDER, "Texture detail", &C.texture_detail, 0, 1, "%.2f", "1 keeps all of it, 0 paints it flat", WITH_CEL},
+     "Fewer look more like a cartoon. Near the camera it only shows with Texture detail below 1", ALWAYS, WITH_CEL},
+    {ITEM_SLIDER, "Texture detail", &C.texture_detail, 0, 1, "%.2f", "1 keeps all of it, 0 paints it flat", ALWAYS,
+     WITH_CEL},
     {ITEM_SLIDER, "Detail far away", &C.far_detail, 0, 1, "%.2f",
-     "1 keeps distant textures as sharp as near ones, 0 paints them over", WITH_CEL},
+     "1 keeps distant textures as sharp as near ones, 0 paints them over", ALWAYS, WITH_CEL},
 
-    {ITEM_SECTION, "Grass", NULL, 0, 0, NULL, NULL, ANY_FILTER},
-    {ITEM_SWITCH, "Grass on", &C.grass, 0, 0, NULL, NULL, ANY_FILTER},
-    {ITEM_HERE, "Ignore grass for this area", NULL, 0, 0, NULL,
-     "No grass where you are now, by day or by night. Click again to bring it back", ANY_FILTER},
-    {ITEM_IGNORED, "Areas without grass (untick one to bring its grass back):", NULL, 0, 0, NULL, NULL, ANY_FILTER},
-    {ITEM_SLIDER, "Blade height", &C.height, 5, 100, "%.0f", "100 = 1 metre", ANY_FILTER},
-    {ITEM_SLIDER, "Blade width", &C.width, 0.5f, 10, "%.1f", NULL, ANY_FILTER},
-    {ITEM_WHOLE, "Blades in a tuft", &C.blades, 1, MAXBLADE, "%d", "More blades cost FPS", ANY_FILTER},
-    {ITEM_SLIDER, "Density", &C.density, 0.2f, 1, "%.2f", "Denser grass costs FPS", ANY_FILTER},
-    {ITEM_SLIDER, "Distance", &C.distance, 1000, 15000, "%.0f",
-     "How far away grass is drawn. Farther costs FPS", ANY_FILTER},
-    {ITEM_SLIDER, "Distant detail", &C.detail, 0.25f, 3, "%.2f",
-     "Higher keeps distant blades finer and costs FPS", ANY_FILTER},
-    {ITEM_SLIDER, "Wind", &C.wind, 0, 3, "%.2f", "0 = still", ANY_FILTER},
-    {ITEM_SLIDER, "Wind direction", &C.wind_direction, 0, 360, "%.0f", "Degrees", ANY_FILTER},
-    {ITEM_SLIDER, "Brightness at the root", &C.root_brightness, 0, 2, "%.2f", NULL, ANY_FILTER},
-    {ITEM_SLIDER, "Brightness at the tip", &C.tip_brightness, 0, 2, "%.2f", NULL, ANY_FILTER},
-    {ITEM_SLIDER, "Red", &C.tint[0], 0, 1.99f, "%.2f", "Colour of the grass: 1 = as the ground under it", ANY_FILTER},
-    {ITEM_SLIDER, "Green", &C.tint[1], 0, 1.99f, "%.2f", NULL, ANY_FILTER},
-    {ITEM_SLIDER, "Blue", &C.tint[2], 0, 1.99f, "%.2f", NULL, ANY_FILTER},
+    {ITEM_SECTION, "Colours", NULL, 0, 0, NULL, NULL, ALWAYS, 0},
+    {ITEM_SLIDER, "Saturation", &C.saturation, 0, 2, "%.2f", NULL, ALWAYS, 0},
+    {ITEM_SLIDER, "Contrast", &C.contrast, 0.5f, 1.5f, "%.2f", NULL, ALWAYS, 0},
+    {ITEM_SLIDER, "Warmth", &C.warmth, -1, 1, "%.2f", "Below 0 is colder", ALWAYS, 0},
+    {ITEM_SLIDER, "Dark corners", &C.vignette, 0, 1, "%.2f", NULL, ALWAYS, 0},
+    {ITEM_SLIDER, "Sharpen", &C.sharpen, 0, 1, "%.2f", "Works with the filter off", ALWAYS, NO_FILTER},
 
-    {ITEM_SECTION, "Colours of the whole picture", NULL, 0, 0, NULL, NULL, ANY_FILTER},
-    {ITEM_SLIDER, "Saturation", &C.saturation, 0, 2, "%.2f", NULL, ANY_FILTER},
-    {ITEM_SLIDER, "Contrast", &C.contrast, 0.5f, 1.5f, "%.2f", NULL, ANY_FILTER},
-    {ITEM_SLIDER, "Warmth", &C.warmth, -1, 1, "%.2f", "Below 0 is colder", ANY_FILTER},
-    {ITEM_SLIDER, "Dark corners", &C.vignette, 0, 1, "%.2f", NULL, ANY_FILTER},
-    {ITEM_SLIDER, "Sharpen", &C.sharpen, 0, 1, "%.2f", "Works with the filter off", 1 << 0},
+    {ITEM_SECTION, "Ground and rocks", &C.surface_depth, 0, 0, NULL, NULL, ALWAYS, 0},
+    {ITEM_SLIDER, "Depth", &C.surface_depth, 0, 2, "%.2f",
+     "How far rocks stand out. 0 = off, 1 = as meant. A change shows after half a second", ALWAYS, 0},
+    {ITEM_SLIDER, "Flatten rocks on paths", &C.path_wear, 0, 1, "%.2f",
+     "On dirt paths people have trodden the rocks in. 0 = not at all, 1 = flat in the middle", DEPTH_ON, 0},
+    {ITEM_SLIDER, "Distance from the path", &C.path_reach, 0, MAX_PATH_REACH, "%.0f",
+     "So far beside a path rocks have their full height again. 100 = 1 metre", DEPTH_ON, 0},
 
-    {ITEM_SECTION, "Other", NULL, 0, 0, NULL, NULL, ANY_FILTER},
-    {ITEM_SWITCH, "Write details to log.txt", &C.debug, 0, 0, NULL, "Only for finding faults", ANY_FILTER},
+    {ITEM_SECTION, "Contact shadows", &C.ao, 0, 0, NULL, NULL, ALWAYS, 0},
+    {ITEM_SWITCH, "Contact shadows on", &C.ao, 0, 0, NULL, "Soft shade in corners and where things touch", ALWAYS, 0},
+    {ITEM_SLIDER, "Strength", &C.ao_strength, 0, 2, "%.2f", NULL, SHADOWS_ON, 0},
+    {ITEM_SLIDER, "Reach", &C.ao_radius, 10, 200, "%.0f", "100 = 1 metre", SHADOWS_ON, 0},
+
+    {ITEM_SECTION, "Grass", &C.grass, 0, 0, NULL, NULL, ALWAYS, 0},
+    {ITEM_SWITCH, "Grass on", &C.grass, 0, 0, NULL, NULL, ALWAYS, 0},
+    {ITEM_HERE, "No grass in this area", NULL, 0, 0, NULL,
+     "No grass where you are now, by day or by night. Click again to bring it back", GRASS_ON, 0},
+    {ITEM_GROUP, "Blades", NULL, 0, 0, NULL, NULL, GRASS_ON, 0},
+    {ITEM_SLIDER, "Height", &C.height, 5, 100, "%.0f", "100 = 1 metre", GRASS_ON, 0},
+    {ITEM_SLIDER, "Width", &C.width, 0.5f, 10, "%.1f", NULL, GRASS_ON, 0},
+    {ITEM_WHOLE, "Blades in a tuft", &C.blades, 1, MAXBLADE, "%d", "More blades cost FPS", GRASS_ON, 0},
+    {ITEM_GROUP, "Amount (more costs FPS)", NULL, 0, 0, NULL, NULL, GRASS_ON, 0},
+    {ITEM_SLIDER, "Density", &C.density, 0.2f, 1, "%.2f", NULL, GRASS_ON, 0},
+    {ITEM_SLIDER, "View distance", &C.distance, 1000, 15000, "%.0f", "How far away grass is drawn. 100 = 1 metre", GRASS_ON, 0},
+    {ITEM_SLIDER, "Distant detail", &C.detail, 0.25f, 3, "%.2f", "Higher keeps distant blades finer", GRASS_ON, 0},
+    {ITEM_GROUP, "Wind", NULL, 0, 0, NULL, NULL, GRASS_ON, 0},
+    {ITEM_SLIDER, "Wind strength", &C.wind, 0, 3, "%.2f", "0 = still", GRASS_ON, 0},
+    {ITEM_SLIDER, "Wind direction", &C.wind_direction, 0, 360, "%.0f", "Degrees", GRASS_ON, 0},
+    {ITEM_GROUP, "Colour", NULL, 0, 0, NULL, NULL, GRASS_ON, 0},
+    {ITEM_SLIDER, "Brightness at the root", &C.root_brightness, 0, 2, "%.2f", NULL, GRASS_ON, 0},
+    {ITEM_SLIDER, "Brightness at the tip", &C.tip_brightness, 0, 2, "%.2f", NULL, GRASS_ON, 0},
+    {ITEM_SLIDER, "Red", &C.tint[0], 0, 1.99f, "%.2f", "1 = as the ground under it", GRASS_ON, 0},
+    {ITEM_SLIDER, "Green", &C.tint[1], 0, 1.99f, "%.2f", "1 = as the ground under it", GRASS_ON, 0},
+    {ITEM_SLIDER, "Blue", &C.tint[2], 0, 1.99f, "%.2f", "1 = as the ground under it", GRASS_ON, 0},
+    {ITEM_IGNORED, "Areas without grass", NULL, 0, 0, NULL, NULL, GRASS_ON, 0},
+
+    {ITEM_SECTION, "Share and reset", NULL, 0, 0, NULL, NULL, ALWAYS, 0},
+    {ITEM_LOOKS, "Share your look", NULL, 0, 0, NULL, NULL, ALWAYS, 0},
+    {ITEM_RESET, "Reset everything to the defaults", NULL, 0, 0, NULL, "The list of areas without grass stays as it is",
+     ALWAYS, 0},
+    {ITEM_SWITCH, "Write details to log.txt", &C.debug, 0, 0, NULL, "Only for finding faults", ALWAYS, 0},
 };
 #define MENU_ITEMS ((int)(sizeof menu_items / sizeof *menu_items))
 
@@ -122,6 +148,10 @@ static const struct { void *function; const char *symbol; } clipboard_symbols[] 
     {&clipboard.same_line, "_ZN5ImGui8SameLineEff"},
 };
 #define CLIPBOARD_SYMBOLS ((int)(sizeof clipboard_symbols / sizeof *clipboard_symbols))
+static struct {  // NULL: this build of the port has none, and the sections are not set in
+    void (*in)(float width);
+    void (*out)(float width);
+} menu_indent;
 #define SLIDER_STAYS_IN_RANGE (1 << 9 | 1 << 10)  // ImGuiSliderFlags_AlwaysClamp: also for typed numbers (Ctrl + click)
 
 // ------------------------------------------------------------------ drawing
@@ -177,7 +207,10 @@ static bool menu_here(const MenuItem *item) {
     return changed;
 }
 static bool menu_ignored(const MenuItem *item) {
-    if (ignored_count) ImGui.TextWrapped("%s", item->label);
+    if (ignored_count) {
+        ImGui.SeparatorText(item->label);
+        ImGui.TextWrapped("Untick one to bring its grass back:");
+    }
     for (int i = 0; i < ignored_count; i++) {
         char name[80], label[96];
         bool ignore = true;
@@ -189,34 +222,11 @@ static bool menu_ignored(const MenuItem *item) {
     }
     return false;
 }
-static bool menu_item(const MenuItem *item) {  // true: the player changed it
-    bool changed = false;
-    switch (item->kind) {
-    case ITEM_SECTION: ImGui.SeparatorText(item->label); return false;
-    case ITEM_SWITCH: changed = menu_switch(item); break;
-    case ITEM_CHOICE: changed = ImGui.Combo(item->label, item->value, item->format, -1); break;
-    case ITEM_WHOLE:
-        changed = ImGui.SliderInt(item->label, item->value, (int)item->low, (int)item->high, item->format,
-                                  SLIDER_STAYS_IN_RANGE);
-        break;
-    case ITEM_HERE:
-        if (!here[0]) return false;
-        changed = menu_here(item);
-        break;
-    case ITEM_IGNORED: changed = menu_ignored(item); break;
-    case ITEM_SLIDER:
-        changed = ImGui.SliderFloat(item->label, item->value, item->low, item->high, item->format,
-                                    SLIDER_STAYS_IN_RANGE);
-        break;
-    }
-    if (item->help) ImGui.SetItemTooltip("%s", item->help);
-    return changed;
-}
 // The filter key as a choice: none, F1 to F12.
-static bool menu_filter_key(void) {
+static bool menu_filter_key(const MenuItem *item) {
     static const char entries[] = "None\0F1\0F2\0F3\0F4\0F5\0F6\0F7\0F8\0F9\0F10\0F11\0F12\0";
     int choice = C.filter_key >= KEY_F1 && C.filter_key <= KEY_F12 ? C.filter_key - KEY_F1 + 1 : 0;
-    if (!ImGui.Combo("Key for the next filter", &choice, entries, -1)) return false;
+    if (!ImGui.Combo(item->label, &choice, entries, -1)) return false;
     C.filter_key = choice ? KEY_F1 + choice - 1 : 0;
     return true;
 }
@@ -227,7 +237,6 @@ static bool menu_looks(void) {
     static bool can_undo;
     static const ImVec2 fit = {0, 0};
     if (!clipboard.get) return false;
-    ImGui.SeparatorText("Share your look");
     bool all = ImGui.Button("Copy my look", &fit);
     ImGui.SetItemTooltip("Puts your settings on the clipboard as one line of text, for a chat or a friend");
     clipboard.same_line(0, -1);
@@ -266,19 +275,68 @@ static bool menu_looks(void) {
     if (message[0]) ImGui.TextWrapped("%s", message);
     return paste || undo;
 }
-static void menu_draw(void) {
-    if (!ImGui.CollapsingHeader("Visuals (grass, filters)", 0)) return;
-    ImGui.PushID("visuals module");  // (plugins may use the same labels)
-    ImGui.TextWrapped("Changes show at once and are saved.");
-    bool changed = menu_looks();
-    for (int i = 0; i < MENU_ITEMS; i++)
-        if (menu_items[i].filters >> C.filter & 1) changed |= menu_item(&menu_items[i]);
-    changed |= menu_filter_key();
-    if (ImGui.Button("Reset everything to the defaults", &(ImVec2){0, 0})) {
-        C = defaults;
-        changed = true;
+static bool menu_item(const MenuItem *item) {  // true: the player changed it
+    bool changed = false;
+    switch (item->kind) {
+    case ITEM_SECTION: return false;  // (menu_draw)
+    case ITEM_GROUP: ImGui.SeparatorText(item->label); return false;
+    case ITEM_SWITCH: changed = menu_switch(item); break;
+    case ITEM_CHOICE: changed = ImGui.Combo(item->label, item->value, item->format, -1); break;
+    case ITEM_WHOLE:
+        changed = ImGui.SliderInt(item->label, item->value, (int)item->low, (int)item->high, item->format,
+                                  SLIDER_STAYS_IN_RANGE);
+        break;
+    case ITEM_HERE:
+        if (!here[0]) return false;
+        changed = menu_here(item);
+        break;
+    case ITEM_IGNORED: changed = menu_ignored(item); break;
+    case ITEM_FILTER_KEY: changed = menu_filter_key(item); break;
+    case ITEM_LOOKS: changed = menu_looks(); break;
+    case ITEM_RESET:
+        changed = ImGui.Button(item->label, &(ImVec2){0, 0});
+        if (changed) C = defaults;
+        break;
+    case ITEM_SLIDER:
+        changed = ImGui.SliderFloat(item->label, item->value, item->low, item->high, item->format,
+                                    SLIDER_STAYS_IN_RANGE);
+        break;
     }
-    ImGui.SetItemTooltip("The list of areas without grass stays as it is");
+    if (item->help) ImGui.SetItemTooltip("%s", item->help);
+    return changed;
+}
+static bool is_wanted(const MenuItem *item) {
+    if (item->filters && !(item->filters >> C.filter & 1)) return false;
+    switch (item->condition) {
+    case ALWAYS: break;
+    case DEPTH_ON: return C.surface_depth > 0;
+    case SHADOWS_ON: return C.ao != 0;
+    case GRASS_ON: return C.grass != 0;
+    }
+    return true;
+}
+// A section's title says what is on, so that a folded menu shows it too. true: it is unfolded.
+static bool menu_section(const MenuItem *item) {
+    char title[96];
+    const char *state = NULL;
+    if (item->value == &C.filter) state = filter_name[C.filter];
+    else if (item->value == &C.surface_depth) state = C.surface_depth > 0 ? "on" : "off";
+    else if (item->value) state = *(const int *)item->value ? "on" : "off";
+    // (ImGui knows the section by what follows ###, whatever its title says)
+    snprintf(title, sizeof title, "%s%s%s###%s", item->label, state ? ": " : "", state ? state : "", item->label);
+    return ImGui.CollapsingHeader(title, 0);
+}
+static void menu_draw(void) {
+    if (!ImGui.CollapsingHeader("Visuals (grass, depth, contact shadows, filters)", 0)) return;
+    ImGui.PushID("visuals module");  // (plugins may use the same labels)
+    if (menu_indent.in) menu_indent.in(0);
+    bool changed = false, unfolded = false;
+    for (int i = 0; i < MENU_ITEMS; i++) {
+        const MenuItem *item = &menu_items[i];
+        if (item->kind == ITEM_SECTION) unfolded = menu_section(item);
+        else if (unfolded && is_wanted(item)) changed |= menu_item(item);
+    }
+    if (menu_indent.out) menu_indent.out(0);
     if (changed) settings_changed();
     ImGui.PopID();
 }
@@ -301,6 +359,9 @@ static void menu_start(void) {
             found &= address != NULL;
             *(void **)imgui_symbols[i].function = address;
         }
+        *(void **)&menu_indent.in = symbol_address("_ZN5ImGui6IndentEf");
+        *(void **)&menu_indent.out = symbol_address("_ZN5ImGui8UnindentEf");
+        if (!menu_indent.in || !menu_indent.out) menu_indent.in = menu_indent.out = NULL;
         bool can_share = true;
         for (int i = 0; i < CLIPBOARD_SYMBOLS; i++) {
             void *address = sdl_function(clipboard_symbols[i].symbol);

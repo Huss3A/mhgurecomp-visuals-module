@@ -66,6 +66,9 @@ static uint64_t file_time(const char *path) {
 static bool replace_file(const char *new_path, const char *path) {
     return MoveFileExA(new_path, path, MOVEFILE_REPLACE_EXISTING);
 }
+static void make_folder(const char *path) {
+    CreateDirectoryA(path, NULL);
+}
 
 static void keys_start(void) {}
 static bool key_is_down(int key) {

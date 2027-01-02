@@ -1,9 +1,10 @@
-// (part of visuals.c) The Vulkan side of the screen stage: outlines, filters, colours. Shaders: post.h.
+// (part of visuals.c) The Vulkan side of the screen stage: contact shading, outlines, filters. Shaders: post.h.
 //
 // post() runs once a frame, between the last pass of the 3D scene and the game's own effects:
-//   1. copy the scene's picture, because a shader cannot read what it writes to
-//   2. write the result over the scene's picture
-//   3. put back what the port had bound
+//   1. unless only contact shading is on: copy the scene's picture, because a shader cannot read what it writes to
+//   2. work out the contact shading at half size
+//   3. write the result over the scene's picture (or multiply only the contact shading onto it)
+//   4. put back what the port had bound
 
 // What the screen stage needs for one pair of the game's pictures. The game uses several, and new ones when the
 // resolution changes.
@@ -13,15 +14,15 @@ typedef struct {
     bool ok;
     bool dead;      // the game has destroyed its pictures
     uint64_t used;  // the last frame it was drawn in
-    // What the shader reads: the scene's depth and our copy of the scene's picture.
-    VkImage colour_copy;
-    VkDeviceMemory copy_memory;
-    VkImageView depth_view, copy_view;
-    VkDescriptorSet set;
-    // What draws the result over the scene's picture.
-    VkRenderPass pass;
-    VkFramebuffer target;
-    VkPipeline pipeline;
+    // Our own pictures: a copy of the scene, and the contact shading (half size).
+    VkImage colour_copy, shade;
+    VkDeviceMemory memory[2];
+    VkImageView views[3];
+    // The three things that can be drawn (see post.h): contact shading, the picture, contact shading alone (multiply).
+    VkRenderPass shade_pass, picture_pass, multiply_pass;
+    VkPipeline shade_pipeline, picture_pipeline, multiply_pipeline;
+    VkFramebuffer shade_target, picture_target;
+    VkDescriptorSet shade_set, picture_set;
 } Post;
 #define MAX_POSTS 8
 static Post posts[MAX_POSTS];
@@ -32,18 +33,21 @@ static VkDescriptorSetLayout post_set_layout;
 static VkPipelineLayout post_layout;
 static VkDescriptorPool post_pool;
 static VkSampler nearest_sampler, linear_sampler;
-static VkShaderModule screen_vs, picture_fs;
+static VkShaderModule screen_vs, contact_fs, picture_fs, contact_only_fs;
 
-#define FRAMES_UNTIL_GPU_DONE 60  // after so many frames the GPU no longer uses a picture
+#define SHADE_FORMAT VK_FORMAT_R16G16_SFLOAT  // light that is left, distance
+#define FRAMES_UNTIL_GPU_DONE 60              // after so many frames the GPU no longer uses a picture
 
 // The values the screen shaders get. The layout must match SCREEN_CONSTANTS in post.h.
 typedef struct {
     float projection[4];  // depth A, depth B, x scale, y scale
     float size[4];        // width, height, TextureDetail, FarDetail
+    float contact[4];     // on, radius, strength, how far away it still shows
     float look[4];        // filter, outline, bands, saturation
     float colour[4];      // contrast, warmth, vignette, sharpen
     float cel[4];         // CelTarget, OutlineScales, not used, not used
 } ScreenConstants;
+#define CONTACT_REACH 12000  // contact shading fades out up to here (units)
 
 // ---- small helpers that create Vulkan objects
 static VkImageView make_view(VkImage image, VkFormat format, VkImageAspectFlags aspect) {
@@ -59,20 +63,9 @@ static VkImageView make_view(VkImage image, VkFormat format, VkImageAspectFlags 
     return view;
 }
 
-static VkImage make_image(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage,
-                          VkDeviceMemory *memory_out) {
-    VkImageCreateInfo info = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .imageType = VK_IMAGE_TYPE_2D,
-        .format = format,
-        .extent = {w, h, 1},
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT,
-        .usage = usage,
-    };
+static VkImage make_image_from(const VkImageCreateInfo *info, VkDeviceMemory *memory_out) {
     VkImage image;
-    if (r_vkCreateImage(g_vk->dev, &info, NULL, &image) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (r_vkCreateImage(g_vk->dev, info, NULL, &image) != VK_SUCCESS) return VK_NULL_HANDLE;
 
     VkMemoryRequirements needs;
     d_vkGetImageMemoryRequirements(g_vk->dev, image, &needs);
@@ -88,12 +81,27 @@ static VkImage make_image(uint32_t w, uint32_t h, VkFormat format, VkImageUsageF
     return image;
 }
 
-// A pass that draws over the whole of one picture.
-static VkRenderPass make_pass(VkFormat format) {
+static VkImage make_image(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage,
+                          VkDeviceMemory *memory_out) {
+    VkImageCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = format,
+        .extent = {w, h, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .usage = usage,
+    };
+    return make_image_from(&info, memory_out);
+}
+
+// A pass that draws into one picture. load: whether what is in the picture is kept (needed for multiplying onto it).
+static VkRenderPass make_pass(VkFormat format, VkAttachmentLoadOp load) {
     VkAttachmentDescription picture = {
         .format = format,
         .samples = VK_SAMPLE_COUNT_1_BIT,
-        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        .loadOp = load,
         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
         .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
         .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
@@ -133,20 +141,22 @@ static VkFramebuffer make_target(VkRenderPass pass, VkImageView view, uint32_t w
     return target;
 }
 
-// The pipeline that draws one full-screen triangle with PICTURE_FS. The dynamic states are those of one of the port's own
-// pipelines, so that binding ours changes none of the others.
-static VkPipeline make_screen_pipeline(VkRenderPass pass, const PipeInfo *like) {
+// A pipeline that draws one full-screen triangle. multiply: the result is multiplied onto the picture (its fourth
+// channel stays). The dynamic states are those of one of the port's own pipelines, so that binding ours changes none
+// of the others.
+static VkPipeline make_screen_pipeline(VkRenderPass pass, VkPipelineLayout layout, VkShaderModule vertex_shader,
+                                       VkShaderModule shader, bool multiply, const PipeInfo *like) {
     VkPipelineShaderStageCreateInfo stages[2] = {
         {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .stage = VK_SHADER_STAGE_VERTEX_BIT,
-            .module = screen_vs,
+            .module = vertex_shader,
             .pName = "main",
         },
         {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-            .module = picture_fs,
+            .module = shader,
             .pName = "main",
         },
     };
@@ -173,9 +183,12 @@ static VkPipeline make_screen_pipeline(VkRenderPass pass, const PipeInfo *like) 
     VkPipelineDepthStencilStateCreateInfo no_depth_test = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
     };
+    const VkColorComponentFlags rgb = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
     VkPipelineColorBlendAttachmentState attachment = {
-        .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
-                          VK_COLOR_COMPONENT_A_BIT,
+        .colorWriteMask = multiply ? rgb : rgb | VK_COLOR_COMPONENT_A_BIT,
+        .blendEnable = multiply,
+        .srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR,
+        .dstColorBlendFactor = VK_BLEND_FACTOR_ZERO,
     };
     VkPipelineColorBlendStateCreateInfo blend = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
@@ -199,7 +212,7 @@ static VkPipeline make_screen_pipeline(VkRenderPass pass, const PipeInfo *like) 
         .pDepthStencilState = &no_depth_test,
         .pColorBlendState = &blend,
         .pDynamicState = &dynamic,
-        .layout = post_layout,
+        .layout = layout,
         .renderPass = pass,
     };
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -207,8 +220,8 @@ static VkPipeline make_screen_pipeline(VkRenderPass pass, const PipeInfo *like) 
     return pipeline;
 }
 
-// The two pictures the shader reads. smooth_colour: the colour picture may be read between its pixels.
-static VkDescriptorSet make_set(VkImageView depth, VkImageView colour, bool smooth_colour) {
+// The three pictures a screen shader reads. smooth_colour: the colour picture may be read between its pixels.
+static VkDescriptorSet make_set(VkImageView depth, VkImageView colour, VkImageView shade, bool smooth_colour) {
     VkDescriptorSetAllocateInfo allocate = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = post_pool,
@@ -218,12 +231,13 @@ static VkDescriptorSet make_set(VkImageView depth, VkImageView colour, bool smoo
     VkDescriptorSet set = VK_NULL_HANDLE;
     if (d_vkAllocateDescriptorSets(g_vk->dev, &allocate, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
 
-    VkDescriptorImageInfo pictures[2] = {
+    VkDescriptorImageInfo pictures[3] = {
         {nearest_sampler, depth, VK_IMAGE_LAYOUT_GENERAL},
         {smooth_colour ? linear_sampler : nearest_sampler, colour, VK_IMAGE_LAYOUT_GENERAL},
+        {nearest_sampler, shade, VK_IMAGE_LAYOUT_GENERAL},
     };
-    VkWriteDescriptorSet writes[2];
-    for (uint32_t i = 0; i < 2; i++) {
+    VkWriteDescriptorSet writes[3];
+    for (uint32_t i = 0; i < 3; i++) {
         writes[i] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = set,
@@ -233,14 +247,14 @@ static VkDescriptorSet make_set(VkImageView depth, VkImageView colour, bool smoo
             .pImageInfo = &pictures[i],
         };
     }
-    r_vkUpdateDescriptorSets(g_vk->dev, 2, writes, 0, NULL);
+    r_vkUpdateDescriptorSets(g_vk->dev, 3, writes, 0, NULL);
     return set;
 }
 
 // ---- made once: layouts, samplers, shaders
 static bool make_post_layouts(void) {
-    VkDescriptorSetLayoutBinding bindings[2];
-    for (uint32_t i = 0; i < 2; i++) {
+    VkDescriptorSetLayoutBinding bindings[3];
+    for (uint32_t i = 0; i < 3; i++) {
         bindings[i] = (VkDescriptorSetLayoutBinding){
             .binding = i,
             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -250,17 +264,17 @@ static bool make_post_layouts(void) {
     }
     VkDescriptorSetLayoutCreateInfo set_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 2,
+        .bindingCount = 3,
         .pBindings = bindings,
     };
     if (d_vkCreateDescriptorSetLayout(g_vk->dev, &set_info, NULL, &post_set_layout) != VK_SUCCESS) return false;
 
-    // One set of two pictures for each Post.
-    VkDescriptorPoolSize pool_size = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * MAX_POSTS};
+    // Room for MAX_POSTS times two sets of three pictures, and some to spare.
+    VkDescriptorPoolSize pool_size = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64};
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-        .maxSets = MAX_POSTS,
+        .maxSets = 20,
         .poolSizeCount = 1,
         .pPoolSizes = &pool_size,
     };
@@ -298,8 +312,10 @@ static bool post_init(void) {
     state = -1;
     if (!make_post_layouts() || !make_post_samplers()) return false;
     screen_vs = p_compile(SCREEN_VS, 0, "visuals screen vs");
+    contact_fs = p_compile(CONTACT_FS, 1, "visuals contact fs");
     picture_fs = p_compile(PICTURE_FS, 1, "visuals picture fs");
-    if (!screen_vs || !picture_fs) {
+    contact_only_fs = p_compile(CONTACT_ONLY_FS, 1, "visuals contact only fs");
+    if (!screen_vs || !contact_fs || !picture_fs || !contact_only_fs) {
         LOG("the screen stage's shaders failed\n");
         return false;
     }
@@ -338,14 +354,20 @@ static void to_general(VkCommandBuffer cb, VkImage image) {
 // ---- one Post per pair of the game's pictures
 static void post_free(Post *p) {
     VkDevice dev = g_vk->dev;
-    if (p->set) d_vkFreeDescriptorSets(dev, post_pool, 1, &p->set);
-    d_vkDestroyPipeline(dev, p->pipeline, NULL);
-    d_vkDestroyFramebuffer(dev, p->target, NULL);
-    d_vkDestroyRenderPass(dev, p->pass, NULL);
-    d_vkDestroyImageView(dev, p->depth_view, NULL);
-    d_vkDestroyImageView(dev, p->copy_view, NULL);
+    VkDescriptorSet sets[2] = {p->shade_set, p->picture_set};
+    if (sets[0] && sets[1]) d_vkFreeDescriptorSets(dev, post_pool, 2, sets);
+    d_vkDestroyPipeline(dev, p->shade_pipeline, NULL);
+    d_vkDestroyPipeline(dev, p->picture_pipeline, NULL);
+    d_vkDestroyPipeline(dev, p->multiply_pipeline, NULL);
+    d_vkDestroyFramebuffer(dev, p->shade_target, NULL);
+    d_vkDestroyFramebuffer(dev, p->picture_target, NULL);
+    d_vkDestroyRenderPass(dev, p->shade_pass, NULL);
+    d_vkDestroyRenderPass(dev, p->picture_pass, NULL);
+    d_vkDestroyRenderPass(dev, p->multiply_pass, NULL);
+    for (int i = 0; i < 3; i++) d_vkDestroyImageView(dev, p->views[i], NULL);
     r_vkDestroyImage(dev, p->colour_copy, NULL);
-    d_vkFreeMemory(dev, p->copy_memory, NULL);
+    r_vkDestroyImage(dev, p->shade, NULL);
+    for (int i = 0; i < 2; i++) d_vkFreeMemory(dev, p->memory[i], NULL);
     memset(p, 0, sizeof *p);
 }
 
@@ -368,30 +390,53 @@ static bool post_create(VkCommandBuffer cb, Post *p, const FbInfo *scene, int co
     const ImgInfo *depth = mget(&img_info, (uint64_t)p->depth);
     if (!colour || !depth || colour->samples != VK_SAMPLE_COUNT_1_BIT ||
         !(colour->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(depth->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
-        LOG("the scene's picture cannot be read (samples %d, usage %x / %x): no filters\n",
+        LOG("the scene's picture cannot be read (samples %d, usage %x / %x): no contact shading and filters\n",
             colour ? (int)colour->samples : 0, colour ? colour->usage : 0, depth ? depth->usage : 0);
         return false;
     }
 
-    // what the shader reads
+    // pictures
+    uint32_t half_w = (p->w + 1) / 2;
+    uint32_t half_h = (p->h + 1) / 2;
     const VkImageUsageFlags copy_usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    p->colour_copy = make_image(p->w, p->h, colour->fmt, copy_usage, &p->copy_memory);
-    if (!p->colour_copy) return false;
+    const VkImageUsageFlags shade_usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    p->colour_copy = make_image(p->w, p->h, colour->fmt, copy_usage, &p->memory[0]);
+    p->shade = make_image(half_w, half_h, SHADE_FORMAT, shade_usage, &p->memory[1]);
+    if (!p->colour_copy || !p->shade) return false;
     to_general(cb, p->colour_copy);
-    p->depth_view = make_view(p->depth, depth->fmt, VK_IMAGE_ASPECT_DEPTH_BIT);
-    p->copy_view = make_view(p->colour_copy, colour->fmt, VK_IMAGE_ASPECT_COLOR_BIT);
+    to_general(cb, p->shade);
+    VkImageView depth_view = make_view(p->depth, depth->fmt, VK_IMAGE_ASPECT_DEPTH_BIT);
+    VkImageView copy_view = make_view(p->colour_copy, colour->fmt, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkImageView shade_view = make_view(p->shade, SHADE_FORMAT, VK_IMAGE_ASPECT_COLOR_BIT);
+    p->views[0] = depth_view;
+    p->views[1] = copy_view;
+    p->views[2] = shade_view;
+
+    // passes. multiply_pass draws into picture_target too: the two passes differ only in the load operation.
+    VkFormat picture_format = scene->view_infos[colour_index]->fmt;
+    p->shade_pass = make_pass(SHADE_FORMAT, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+    p->picture_pass = make_pass(picture_format, VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+    p->multiply_pass = make_pass(picture_format, VK_ATTACHMENT_LOAD_OP_LOAD);
+    p->shade_target = make_target(p->shade_pass, shade_view, half_w, half_h);
+    p->picture_target = make_target(p->picture_pass, scene->views[colour_index], p->w, p->h);
+
+    // what the shaders read
     VkFormatProperties format_can;
     p_fmtprops(g_vk->phys, colour->fmt, &format_can);
     bool smooth_colour = format_can.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-    p->set = make_set(p->depth_view, p->copy_view, smooth_colour);
+    p->shade_set = make_set(depth_view, depth_view, depth_view, false);  // (reads the depth only)
+    p->picture_set = make_set(depth_view, copy_view, shade_view, smooth_colour);
 
-    // what draws the result
-    VkFormat picture_format = scene->view_infos[colour_index]->fmt;
-    p->pass = make_pass(picture_format);
-    p->target = make_target(p->pass, scene->views[colour_index], p->w, p->h);
-    p->pipeline = make_screen_pipeline(p->pass, F.scene_pipeline);
+    // pipelines
+    p->shade_pipeline = make_screen_pipeline(p->shade_pass, post_layout, screen_vs, contact_fs, false, F.scene_pipeline);
+    p->picture_pipeline = make_screen_pipeline(p->picture_pass, post_layout, screen_vs, picture_fs, false, F.scene_pipeline);
+    bool can_blend = format_can.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+    if (picture_format == colour->fmt && p->multiply_pass && can_blend) {
+        p->multiply_pipeline = make_screen_pipeline(p->multiply_pass, post_layout, screen_vs, contact_only_fs, true, F.scene_pipeline);
+    }
 
-    bool ok = p->set && p->target && p->pipeline;
+    bool ok = p->shade_target && p->picture_target && p->shade_set && p->picture_set &&
+              p->shade_pipeline && p->picture_pipeline;
     LOG("screen stage %ux%u, picture format %d: %s\n", p->w, p->h, (int)picture_format, ok ? "ready" : "failed");
     return ok;
 }
@@ -429,6 +474,7 @@ static bool screen_constants(const Post *p, ScreenConstants *out) {
     *out = (ScreenConstants){
         .projection = {depth_a, depth_b, x_scale, y_scale},
         .size = {(float)p->w, (float)p->h, C.texture_detail, C.far_detail},
+        .contact = {(float)C.ao, C.ao_radius, C.ao_strength, CONTACT_REACH},
         .look = {(float)C.filter, C.outline, C.bands, C.saturation},
         .colour = {C.contrast, C.warmth, C.vignette, C.sharpen},
         .cel = {(float)C.cel_target, (float)C.outline_scales},
@@ -453,24 +499,34 @@ static void copy_colour(VkCommandBuffer cb, const Post *p) {
     full_barrier(cb);
 }
 
-static void draw_result(VkCommandBuffer cb, const Post *p, const ScreenConstants *constants) {
-    VkViewport viewport = {0, 0, (float)p->w, (float)p->h, 0, 1};
-    VkRect2D area = {{0, 0}, {p->w, p->h}};
+static void draw_full_screen(VkCommandBuffer cb, VkRenderPass pass, VkFramebuffer target, uint32_t w, uint32_t h,
+                             VkPipeline pipeline, VkDescriptorSet set, const ScreenConstants *constants) {
+    VkViewport viewport = {0, 0, (float)w, (float)h, 0, 1};
+    VkRect2D area = {{0, 0}, {w, h}};
     VkRenderPassBeginInfo begin = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-        .renderPass = p->pass,
-        .framebuffer = p->target,
+        .renderPass = pass,
+        .framebuffer = target,
         .renderArea = area,
     };
     r_vkCmdSetViewport(cb, 0, 1, &viewport);
     r_vkCmdSetScissor(cb, 0, 1, &area);
     r_vkCmdBeginRenderPass(cb, &begin, VK_SUBPASS_CONTENTS_INLINE);
-    r_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeline);
-    r_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, post_layout, 0, 1, &p->set, 0, NULL);
+    r_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    r_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, post_layout, 0, 1, &set, 0, NULL);
     d_vkCmdPushConstants(cb, post_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof *constants, constants);
     r_vkCmdDraw(cb, 3, 1, 0, 0);
     r_vkCmdEndRenderPass(cb);
     full_barrier(cb);
+}
+
+// Back to what the port last set (it does not set again what it believes is still bound).
+static void restore_port_state(VkCommandBuffer cb) {
+    if (F.pipeline) r_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, F.pipeline);
+    if (F.have_viewport) {
+        r_vkCmdSetViewport(cb, 0, 1, &F.viewport);
+        r_vkCmdSetScissor(cb, 0, 1, &F.scissor);
+    }
 }
 
 // The screen stage. scene: the pass that drew the 3D scene.
@@ -486,16 +542,17 @@ static void post(VkCommandBuffer cb, const FbInfo *scene) {
     ScreenConstants constants;
     if (!screen_constants(p, &constants)) return;
 
+    bool multiply = colours_as_they_are() && p->multiply_pipeline;
     full_barrier(cb);
-    copy_colour(cb, p);
-    draw_result(cb, p, &constants);
+    if (!multiply) copy_colour(cb, p);
+    if (C.ao) {
+        draw_full_screen(cb, p->shade_pass, p->shade_target, (p->w + 1) / 2, (p->h + 1) / 2,
+                         p->shade_pipeline, p->shade_set, &constants);
+    }
+    draw_full_screen(cb, multiply ? p->multiply_pass : p->picture_pass, p->picture_target, p->w, p->h,
+                     multiply ? p->multiply_pipeline : p->picture_pipeline, p->picture_set, &constants);
 
     F.stage_depth = scene->view_infos[scene->depth_index]->image;
 
-    // Back to what the port last set (it does not set again what it believes is still bound).
-    if (F.pipeline) r_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, F.pipeline);
-    if (F.have_viewport) {
-        r_vkCmdSetViewport(cb, 0, 1, &F.viewport);
-        r_vkCmdSetScissor(cb, 0, 1, &F.scissor);
-    }
+    restore_port_state(cb);
 }
