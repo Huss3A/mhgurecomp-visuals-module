@@ -322,8 +322,9 @@ static bool menu_section(const MenuItem *item) {
     if (item->value == &C.filter) state = filter_name[C.filter];
     else if (item->value == &C.surface_depth) state = C.surface_depth > 0 ? "on" : "off";
     else if (item->value) state = *(const int *)item->value ? "on" : "off";
-    // (ImGui knows the section by what follows ###, whatever its title says)
-    snprintf(title, sizeof title, "%s%s%s###%s", item->label, state ? ": " : "", state ? state : "", item->label);
+    // (ImGui knows the section by what follows ###, whatever its title says. Not by its label alone: since ImGui 1.92.6
+    // "###Filter" is the same ID as the choice "Filter" inside it, and two of one ID make ImGui show an error.)
+    snprintf(title, sizeof title, "%s%s%s###section %s", item->label, state ? ": " : "", state ? state : "", item->label);
     return ImGui.CollapsingHeader(title, 0);
 }
 static void menu_draw(void) {
